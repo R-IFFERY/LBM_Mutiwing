@@ -342,8 +342,87 @@ subroutine apply_motion_row(row)
             sa_arr(wing) = sa_arr(wing) - x_base
             sb_arr(wing) = sb_arr(wing) - y_base
         endif
+        if (solve_dynamic_equations) then
+            ! Keep each wing's initial x, then add the common dynamic translation.
+            ! Pitch and any prescribed vertical motion follow the supplied row.
+            sa_arr(wing) = 0d0
+            if (motion_source_kind.eq.motion_source_file) then
+                sa_arr(wing) = motion_table(1,col+3) - x_base
+            endif
+            sau_arr(wing) = 0d0
+            saac_arr(wing) = 0d0
+        endif
+        if (solve_vertical_dynamics) then
+            sb_arr(wing) = 0d0
+            if (motion_source_kind.eq.motion_source_file) then
+                sb_arr(wing) = motion_table(1,col+6) - y_base
+            endif
+            sbv_arr(wing) = 0d0
+            sbac_arr(wing) = 0d0
+        endif
     enddo
 
+end subroutine
+
+subroutine update_horizontal_acceleration(horizontal_force,scale)
+    use com_date
+    implicit none
+    real(kind=ps), intent(in) :: horizontal_force,scale
+    real(kind=ps) :: total_mass
+
+    if (.not.solve_dynamic_equations) return
+    ! IBM force is still in lattice units here, before coefficient conversion.
+    ! All wings share one translation; identical wing masses add together.
+    total_mass=dble(wing_count)*solid_den/(scale*scale)
+    if (closed_boundary) total_mass=total_mass*area_airfoil
+    body_rel_a_prev(1)=body_rel_a(1)
+    body_rel_a(1)=horizontal_force/total_mass
+end subroutine
+
+subroutine reset_vertical_motion()
+    use com_date
+    implicit none
+    body_vertical_a=0d0
+    body_vertical_v=0d0
+    body_vertical_s=0d0
+    !$acc update device(body_vertical_a,body_vertical_v,body_vertical_s)
+end subroutine
+
+subroutine update_vertical_acceleration(vertical_force,scale)
+    use com_date
+    implicit none
+    real(kind=ps), intent(in) :: vertical_force,scale
+    real(kind=ps) :: total_mass
+
+    if (.not.solve_vertical_dynamics) return
+    total_mass=dble(wing_count)*solid_den/(scale*scale)
+    if (closed_boundary) total_mass=total_mass*area_airfoil
+    body_vertical_a=vertical_force/total_mass
+end subroutine
+
+subroutine advance_vertical_motion()
+    use com_date
+    implicit none
+
+    if (.not.solve_vertical_dynamics) return
+    ! Same lattice dt=1 and physical-unit conversion as horizontal translation.
+    body_vertical_s=body_vertical_s+body_vertical_v+0.5d0*body_vertical_a
+    body_vertical_v=body_vertical_v+body_vertical_a
+end subroutine
+
+subroutine advance_horizontal_motion()
+    use com_date
+    implicit none
+
+    if (.not.solve_dynamic_equations) return
+    ! Advance from the previous tick using its force. The finest lattice dt=1;
+    ! physical dt=mesh_min_scale*UU, x=scale*s_lattice, u=v_lattice/UU.
+    body_rel_v_prev(1)=body_rel_v(1)
+    body_rel_s_prev(1)=body_rel_s(1)
+    body_rel_s(1)=body_rel_s(1)+body_rel_v(1)+0.5d0*body_rel_a(1)
+    body_rel_pos(1)=body_rel_s(1)
+    body_rel_v(1)=body_rel_v(1)+body_rel_a(1)
+    call update_body_extra_from_rel()
 end subroutine
 
 real(kind=ps) function smooth_r(x)

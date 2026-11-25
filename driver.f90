@@ -23,6 +23,48 @@ subroutine init_motion_runtime()
 
     if (myid.eq.0) then
         env_value = ''
+        call get_environment_variable('LBM_SELF_PROPELLED', env_value, status=env_status)
+        if (env_status.eq.0) then
+            call uppercase_ascii_text(env_value)
+            select case(trim(adjustl(env_value)))
+            case('1','TRUE')
+                solve_dynamic_equations = .true.
+            case('0','FALSE')
+                solve_dynamic_equations = .false.
+            case default
+                print*, 'LBM_SELF_PROPELLED must be 1/0 or TRUE/FALSE'
+                call MPI_ABORT(MPI_COMM_WORLD,914,ierr)
+            end select
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_VERTICAL_SELF_PROPELLED', env_value, status=env_status)
+        if (env_status.eq.0) then
+            call uppercase_ascii_text(env_value)
+            select case(trim(adjustl(env_value)))
+            case('1','TRUE')
+                solve_vertical_dynamics = .true.
+            case('0','FALSE')
+                solve_vertical_dynamics = .false.
+            case default
+                print*, 'LBM_VERTICAL_SELF_PROPELLED must be 1/0 or TRUE/FALSE'
+                call MPI_ABORT(MPI_COMM_WORLD,914,ierr)
+            end select
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_FOLLOW_MESH', env_value, status=env_status)
+        if (env_status.eq.0) then
+            call uppercase_ascii_text(env_value)
+            select case(trim(adjustl(env_value)))
+            case('1','TRUE')
+                follow_mesh=.true.
+            case('0','FALSE')
+                follow_mesh=.false.
+            case default
+                print*, 'LBM_FOLLOW_MESH must be 1/0 or TRUE/FALSE'
+                call MPI_ABORT(MPI_COMM_WORLD,914,ierr)
+            end select
+        endif
+        env_value = ''
         call get_environment_variable('LBM_MOTION_SOURCE', env_value, status=env_status)
         if (env_status.eq.0) then
             call uppercase_ascii_text(env_value)
@@ -41,6 +83,15 @@ subroutine init_motion_runtime()
     endif
 
     call MPI_BCAST(motion_source_kind, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(solve_dynamic_equations, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(solve_vertical_dynamics, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(follow_mesh, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    !$acc update device(solve_dynamic_equations,solve_vertical_dynamics)
+    if ((solve_dynamic_equations.or.solve_vertical_dynamics).and. &
+        (solid_den.le.0d0.or.(closed_boundary.and.area_airfoil.le.0d0))) then
+        if(myid.eq.0) print*, 'Self-propulsion requires positive wing density and area'
+        call MPI_ABORT(MPI_COMM_WORLD,915,ierr)
+    endif
     call MPI_BCAST(zmq_endpoint, len(zmq_endpoint), MPI_CHARACTER, 0, MPI_COMM_WORLD, ierr)
 
     if (motion_source_kind.eq.motion_source_zmq) then
@@ -51,6 +102,17 @@ subroutine init_motion_runtime()
 
     if (myid.eq.0) then
         print*, 'Motion source:', trim(motion_source_name)
+        print*, 'Following mesh:',follow_mesh,' first moving level:',first_moving_level
+        if (solve_dynamic_equations) then
+            print*, 'Horizontal motion: SELF-PROPELLED (total force / total wing mass)'
+        else
+            print*, 'Horizontal motion: PRESCRIBED'
+        endif
+        if (solve_vertical_dynamics) then
+            print*, 'Vertical motion: FORCE-DRIVEN (total vertical force / total wing mass)'
+        else
+            print*, 'Vertical motion: PRESCRIBED'
+        endif
         if (motion_source_kind.eq.motion_source_zmq) then
             print*, 'ZeroMQ endpoint:', trim(zmq_endpoint)
             print*, 'ZeroMQ flow output mode: explicit SAVE command'
@@ -217,6 +279,7 @@ subroutine reset_zmq_episode(mesh, n, flag2, pending_flow_output)
     call init(mesh)
     call read_boundary(mesh(max_meshid))
 
+    call reset_vertical_motion()
     body_rel_a = 0.0d0
     body_rel_a_prev = 0.0d0
     body_rel_v = 0.0d0
@@ -386,7 +449,7 @@ subroutine run_zmq_time_step(mesh, n, nforce, h, flag2, pending_flow_output)
     if (n.ge.2) call erranalysis(mesh, n)
     call evolution(mesh, n, nforce, h)
 
-    ! Fixed nested boxes: prescribed translation moves the body, not the mesh.
+    ! Synchronized mesh following is handled inside evolution.
     if (flag2.gt.0) flag2 = flag2 - 1
     if ((myid.eq.0).and.(mod(n,100).eq.0)) then
         print*, '在线模式已迭代', n, '步，误差为：', err

@@ -2,6 +2,7 @@ Subroutine init(mesh)
 	!$acc routine (D2Q9feq) seq
 	use com_date
     use meshtype
+    use nested_grid, only: reset_mesh_following
 	implicit none
 	
 
@@ -9,6 +10,7 @@ Subroutine init(mesh)
 	type(mesh_dat) mesh(max_meshid)
 	Real (kind=ps), external :: D2Q9feq
 
+    call reset_mesh_following(mesh)
 	time=0.0d0
 	call mode
 	call D2Q9model
@@ -191,11 +193,16 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 
     l1=2
     l2=mesh(max_meshid)%Ny-1
+    ! State, geometry and output all refer to time (cycle1-1)*dt.
+    if(cycle1.gt.1) call advance_horizontal_motion()
+    if(cycle1.gt.1) call advance_vertical_motion()
+    time=dble(cycle1-1)*(mesh_min_scale*UU)
+    call mode
+    call maybe_follow_mesh(mesh,cycle1)
     call prepare_nested_tick(mesh,cycle1)
 	do n=1,size(layer1)
         time=dble(cycle1-1)*(mesh(layer1(1))%scale*UU)
         if(time.ge.0.0d0) then
-            call mode
             !angle_arr(1)=-body_rel_theta(1)
             !omega_arr(1)=-body_rel_temp_theta(1)/(mesh(layer1(1))%scale*UU)
             !omgac_arr(1)=-(par1*body_rel_theta(1)+par2*mom/(UU*UU*(1.0d0/(mesh(layer1(1))%scale*mesh(layer1(1))%scale))))
@@ -231,6 +238,8 @@ Subroutine evolution(mesh,cycle1,nforce,h)
         call collect_ibm_velocity(mesh(max_meshid))
 		call immersed_boundary_wu(mesh(max_meshid),h)
         call distribute_ibm_velocity(mesh(max_meshid))
+        call update_horizontal_acceleration(sum(wing_force(1:wing_count,1)),mesh(max_meshid)%scale)
+        call update_vertical_acceleration(sum(wing_force(1:wing_count,2)),mesh(max_meshid)%scale)
 		call cpu_time(time_e3)
 		call cpu_time(time_s4)
 		call colission(mesh(max_meshid),sp,ep,l1,l2)
@@ -273,11 +282,14 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 		        do wing=1,wing_count
 		            force_row(col)=wing_initial_x_origin + dble(wing-1)*wing_initial_x_spacing + sa_arr(wing) + &
 		                body_extra_s(wing)/(1.0d0/mesh(layer1(n))%scale)
-		            force_row(col+1)=sau_arr(wing)
+		            force_row(col+1)=sau_arr(wing)+body_extra_v(wing)/UU
 		            force_row(col+2)=saac_arr(wing)
-		            force_row(col+3)=wing_initial_y_origin + sb_arr(wing)
-	            force_row(col+4)=sbv_arr(wing)
+                    if(solve_dynamic_equations) force_row(col+2)= &
+                        body_rel_a(1)/(UU*UU*mesh(max_meshid)%scale)
+		            force_row(col+3)=wing_initial_y_origin + sb_arr(wing)+body_vertical_s*mesh(max_meshid)%scale
+	            force_row(col+4)=sbv_arr(wing)+body_vertical_v/UU
 	            force_row(col+5)=sbac_arr(wing)
+                if(solve_vertical_dynamics) force_row(col+5)=body_vertical_a/(UU*UU*mesh(max_meshid)%scale)
 	            force_row(col+6)=angle_arr(wing)
 	            force_row(col+7)=omega_arr(wing)
 	            force_row(col+8)=omgac_arr(wing)
@@ -300,8 +312,10 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 		            motion_row(1)=time
 		            col=2
 		            do wing=1,wing_count
-		                motion_row(col)=0.0d0
-		                motion_row(col+1)=body_extra_v(wing)/UU
+		                motion_row(col)=saac_arr(wing)
+                        if(solve_dynamic_equations) motion_row(col)= &
+                            body_rel_a(1)/(UU*UU*mesh(max_meshid)%scale)
+		                motion_row(col+1)=sau_arr(wing)+body_extra_v(wing)/UU
 		                motion_row(col+2)=wing_initial_x_origin + dble(wing-1)*wing_initial_x_spacing + sa_arr(wing) + &
 		                    body_extra_s(wing)/(1.0d0/mesh(layer1(n))%scale)
 		                col=col+3

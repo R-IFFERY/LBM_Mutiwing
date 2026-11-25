@@ -5,9 +5,16 @@ subroutine ini_mesh(n,mesh)
     implicit none
     integer :: n,k,total
     real(kind=ps) :: width,height
+    real(kind=ps) :: ox(max_meshid),oy(max_meshid)
+    integer :: nx(max_meshid),ny(max_meshid)
     type(mesh_dat) :: mesh(n)
 
-    if (n.ne.max_meshid.or.numprocs.gt.((nint(40d0/mesh_max_scale)+1)/4)) then
+    call initial_grid_geometry(ox,oy,nx,ny)
+    if(first_moving_level.le.1.or.first_moving_level.gt.max_meshid) then
+        if(myid.eq.0) print*, 'Invalid first_moving_level'
+        call MPI_ABORT(MPI_COMM_WORLD,910,ierr)
+    endif
+    if (n.ne.max_meshid.or.numprocs.gt.minval(nx)/4) then
         if(myid.eq.0) print*, 'Invalid mesh count or too many MPI ranks'
         call MPI_ABORT(MPI_COMM_WORLD,910,ierr)
     endif
@@ -19,8 +26,8 @@ subroutine ini_mesh(n,mesh)
 	mesh(k)%meshid=k
 	mesh(k)%layer=k
 	mesh(k)%scale=mesh_max_scale/2**(k-1)
-	mesh(k)%Nx=nint(width/mesh(k)%scale)+1
-	mesh(k)%Ny=nint(height/mesh(k)%scale)+1
+	mesh(k)%Nx=nx(k)
+	mesh(k)%Ny=ny(k)
 	mesh(k)%dx=1.0d0
 	mesh(k)%dy=1.0d0
 	mesh(k)%Lx=mesh(k)%dx*dble(mesh(k)%Nx)
@@ -33,8 +40,8 @@ subroutine ini_mesh(n,mesh)
 	allocate(mesh(k)%body(mesh(k)%Nx,mesh(k)%Ny))
 	allocate(mesh(k)%left(mesh(k)%Ny,4),mesh(k)%right(mesh(k)%Ny,4),mesh(k)%up(mesh(k)%Nx,4),mesh(k)%down(mesh(k)%Nx,4))	!(:,1)与几号网格邻接；=0，则为数值边界条件，(:,2)是否有对应的临界网格交换点，=0，没有交换点，=1有交换点，(:,3)邻接网格的x编号，(:,4)邻接网格的y编号
 	allocate(mesh(k)%leftf2(2:mesh(k)%Ny-1,Q),mesh(k)%rightf2(2:mesh(k)%Ny-1,Q),mesh(k)%upf2(mesh(k)%Nx,Q),mesh(k)%downf2(mesh(k)%Nx,Q))
-	mesh(k)%ox=grid_xmin(k)
-	mesh(k)%oy=grid_ymin(k)
+	mesh(k)%ox=ox(k)
+	mesh(k)%oy=oy(k)
 	!内存分配
 	mesh(k)%start_row=myid*int(mesh(k)%Nx/numprocs)-1
 	mesh(k)%end_row=(myid+1)*int(mesh(k)%Nx/numprocs)
@@ -64,7 +71,8 @@ subroutine ini_mesh(n,mesh)
         total=total+mesh(k)%nodescounts
         if (myid.eq.0) then
             print*, 'Level',k,' Nx,Ny=',mesh(k)%Nx,mesh(k)%Ny
-            print*, ' x=',grid_xmin(k),grid_xmax(k),' y=',grid_ymin(k),grid_ymax(k)
+            print*, ' x=',mesh(k)%ox,mesh(k)%ox+(nx(k)-1)*mesh(k)%scale, &
+                ' y=',mesh(k)%oy,mesh(k)%oy+(ny(k)-1)*mesh(k)%scale
             print*, ' spacing=',mesh(k)%scale,' physical dt=',UU*mesh(k)%scale,' tau=',mesh(k)%tau_f
         endif
     enddo

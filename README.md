@@ -7,15 +7,15 @@
 
 当前代码默认参数下：
 
-- 翼数量：2
+- 翼数量：由 `wing_count` 指定，当前为1
 - 物面边界条件：IBM (`bc_num=4`)
-- 网格尺寸：`width=40`，`height=20`
-- 四层固定嵌套网格，间距从外到内为 `0.08、0.04、0.02、0.01`
-- 最外层范围：`[-20,20] × [-10,10]`，最细层范围：`[-8,8] × [-4,4]`
+- 网格尺寸：`width=40`，`height=24`
+- 六层嵌套网格，间距从外到内为 `0.32、0.16、0.08、0.04、0.02、0.01`
+- 外三层固定，内三层默认随翼型共同平移；最外层 `[-18,22] × [-12,12]`，最细层初始 `[-1,4] × [-1.5,1.5]`
 - 流体特征速度：`UU=0.01`
 - 最细层仿真时间步：`dt = mesh_min_scale * UU = 0.0001`，运动输入与在线接口使用此时间步
 
-四层范围、层间交换、输出及续算说明见 [NESTED_GRID.md](./NESTED_GRID.md)。
+六层实际范围、边界对齐、跟随算法、输出及续算说明见 [NESTED_GRID.md](./NESTED_GRID.md)。
 
 离线运动文件名不再要求包含 `k...st...`。流场在 `t=30、31、32、33、34、35` 自动各保存一次，
 时间单位与运动文件第一列相同；运动数据必须覆盖所需保存时刻。当前时间步下对应
@@ -29,7 +29,7 @@
 - `zmq_comm.f90`：ZeroMQ 协议解析与回复
 - `solution.f90`：主求解流程、力输出、流场输出
 - `nested_grid.f90`：嵌套层推进、时空插值、MRT 分布函数转换和细到粗回传
-- `nested_io.f90`：去除覆盖区的多层流场输出、四层续算文件
+- `nested_io.f90`：去除覆盖区的多层流场输出、移动网格续算文件
 - `airfoil.f90`：边界读取与翼型几何更新
 - `boundary_condition.f90`：浸没边界、受力和力矩计算
 - `motion_params.dat`：离线模式运动输入
@@ -100,11 +100,59 @@ env -u LBM_MOTION_SOURCE -u LBM_ZMQ_ENDPOINT mpirun -np 1 ./exe
 
 ## 4. 关键参数
 
+### 平移运动模式：受力驱动 / 预设位置
+
+`main.f90` 中的开关为：
+
+```fortran
+logical :: solve_dynamic_equations=.true.
+logical :: solve_vertical_dynamics=.true.
+```
+
+- `solve_dynamic_equations` 控制水平方向，`solve_vertical_dynamics` 独立控制竖直方向，默认均为 `.true.`。
+- `.true.`：该方向从静止开始，根据所有翼在该方向的合力计算共同速度和位移。
+- `.false.`：该方向的位置、速度和加速度继续使用运动输入。
+
+也可以在启动时覆盖开关，无需重新编译；只在启动时选择，不能在运行中切换：
+
+```bash
+LBM_SELF_PROPELLED=1 LBM_VERTICAL_SELF_PROPELLED=1 mpirun -np 1 ./exe  # 两方向均由受力决定
+LBM_SELF_PROPELLED=1 LBM_VERTICAL_SELF_PROPELLED=0 mpirun -np 1 ./exe  # 水平自推进，预设升沉
+LBM_SELF_PROPELLED=0 LBM_VERTICAL_SELF_PROPELLED=1 mpirun -np 1 ./exe  # 预设水平，竖直受力运动
+LBM_SELF_PROPELLED=0 LBM_VERTICAL_SELF_PROPELLED=0 mpirun -np 1 ./exe  # 两方向均预设
+```
+
+两个环境变量均接受 `TRUE/FALSE`。离线和 ZeroMQ 在线模式均支持。
+`LBM_SELF_PROPELLED` 仍只控制水平运动；需要两方向都预设时，必须同时关闭竖直开关。
+
+受力驱动时，各翼在启用的方向上采用相同平移量，保持该方向的初始相对位置，每片翼使用相同的 `solid_den` 和 `area_airfoil`。
+闭合翼型的总质量为 `wing_count * solid_den * area_airfoil`（二维单位展向长度），
+非闭合边界使用 `wing_count * solid_den`。质量还没有包含额外机身或载荷。
+使用 IBM 原始格子力计算加速度，再以每个最细层时间步更新运动；不会将输出力系数直接当作力。
+当前步的力决定下一步运动，位置增量为 `v*dt + 0.5*a*dt^2`，速度增量为 `a*dt`。
+
+离线受力运动保留文件第一行各翼对应方向的绝对位置作为初始位置。
+水平开关开启时，之后忽略 `x/xv/xa`；竖直开关开启时，之后忽略 `y/yv/ya`，不再叠加预设升沉。
+在线受力运动采用 `wing_initial_x_origin/spacing` 和 `wing_initial_y_origin` 作为初始位置，
+分别忽略启用方向上的 `STEP dx_velocity/dy_velocity`。
+启用方向的初始平移速度为零，合力保留符号。俯仰始终按输入执行，远场来流条件沿用原设置。
+竖直运动使用流体竖直合力，不会额外加入重力、重量或独立浮力项。
+
+默认六层网格的外三层固定、内三层共同跟随，最细间距和时间步保持不变。
+`LBM_FOLLOW_MESH=0` 可关闭网格跟随，固定全部六层。该开关独立于两个方向的运动开关。
+当前范围支持向左移动8个单位；向右8个单位会超出固定第3层，不能由跟随算法自动扩大。
+跟随范围和算法详见 [NESTED_GRID.md](./NESTED_GRID.md)。
+
+续算文件记录运动模式和质量参数；模式不同或自推进质量不匹配时拒绝续算。
+当前存档版本为5，保存运动开关、跟随开关、实际网格原点和跟踪状态。原四层存档不能用于六层续算。
+
+### 其他参数
+
 下面几个参数定义在 [main.f90](./main.f90)：
 
 ```fortran
-parameter (wing_count=2)
-parameter (mesh_max_scale=0.08d0)
+parameter (wing_count=1)
+parameter (mesh_max_scale=0.32d0)
 parameter (wing_initial_x_origin=0.0d0)
 parameter (wing_initial_x_spacing=1.5d0)
 parameter (wing_initial_y_origin=0.5d0)
@@ -132,7 +180,7 @@ parameter (output_stride_x=2,output_stride_y=2)
 
 每一行表示一个时刻的运动参数。
 
-当前 `wing_count=2`，每行共 `19` 列：
+以 `wing_count=2` 为例，每行共 `19` 列（当前源码默认1翼，使用10列）：
 
 ```text
 time
@@ -190,7 +238,7 @@ RESET 0
 
 #### `STEP`
 
-当前 `wing_count=2` 时格式：
+以 `wing_count=2` 为例，格式为：
 
 ```text
 STEP <target_time> <w1_domega> <w1_dxv> <w1_dyv> <w2_domega> <w2_dxv> <w2_dyv>
@@ -256,7 +304,7 @@ STOP
 FORCE <len> <v1> <v2> ... <vN>
 ```
 
-当前 `wing_count=2` 时，返回数组顺序为：
+以 `wing_count=2` 为例，返回数组顺序为：
 
 ```text
 1.  time
@@ -366,24 +414,24 @@ time
 [每个翼: x xv xa y yv ya angle omega omgac]
 ```
 
-这里的位置列写的是实际位置。
+位置、速度和加速度列均写实际状态，包含水平及竖直受力运动贡献；与该行时间、翼型边界位置一致。
 
 ### 8.2 airfoil_motion.dat / airfoil_motion_episode_*.dat
 
-这是当前代码保留的辅助输出文件。
+这是当前代码保留的水平方向辅助输出文件，竖直运动状态见 `force.dat`。
 
 当前每个翼只写了 3 列：
 
 ```text
 time
-[每个翼: 0.0  body_extra_v/UU  x_abs]
+[每个翼: x_acceleration  x_velocity  x_abs]
 ```
 
 它不是完整的二维运动状态文件，不能替代 `force.dat` 中的运动参数列。
 
 ### 8.3 F<n>.dat
 
-Tecplot 风格流场输出，四层组成 13 个矩形流场 zone，粗层被细层覆盖的面积不重复输出，包含：
+Tecplot 风格流场输出，六层组成21个矩形流场 zone，按移动后的原点输出，粗层被细层覆盖的面积不重复输出，包含：
 
 - `X`
 - `Y`

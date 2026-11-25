@@ -27,14 +27,20 @@ module com_date
 	integer bc_num !选择物面边界条件的类型:1.非平衡外推(Guo-Zheng-Shi),2.插值反弹格式(Lallemand-Luo),3.插值反弹格式(Yu-Mei-shyy),4.浸润边界法(基于Wang et al.)
 	parameter (bc_num=4)
 	integer max_meshid
-	parameter (max_meshid=4)
+	parameter (max_meshid=6)
 			real (kind=ps) mesh_max_scale !最外层网格尺寸
-			parameter (mesh_max_scale=0.08d0)
+			parameter (mesh_max_scale=0.32d0)
     real(kind=ps), parameter :: mesh_min_scale=mesh_max_scale/2**(max_meshid-1)
-    real(kind=ps), parameter :: grid_xmin(max_meshid)=(/-20d0,-16d0,-12d0,-8d0/)
-    real(kind=ps), parameter :: grid_xmax(max_meshid)=(/ 20d0, 16d0, 12d0, 8d0/)
-    real(kind=ps), parameter :: grid_ymin(max_meshid)=(/-10d0, -8d0, -6d0,-4d0/)
-    real(kind=ps), parameter :: grid_ymax(max_meshid)=(/ 10d0,  8d0,  6d0, 4d0/)
+    ! Requested bounds. initial_grid_geometry expands child bounds to parent nodes.
+    real(kind=ps), parameter :: grid_xmin(max_meshid)=(/-18d0,-16d0,-14d0,-4d0,-2d0,-1d0/)
+    real(kind=ps), parameter :: grid_xmax(max_meshid)=(/ 22d0, 14d0, 10d0, 8d0, 6d0, 4d0/)
+    real(kind=ps), parameter :: grid_ymin(max_meshid)=(/-12d0,-10d0, -8d0,-5d0,-3d0,-1.5d0/)
+    real(kind=ps), parameter :: grid_ymax(max_meshid)=(/ 12d0, 10d0,  8d0, 5d0, 3d0, 1.5d0/)
+    integer, parameter :: first_moving_level=4
+    logical :: follow_mesh=.true.,follow_reference_ready=.false.
+    real(kind=ps), parameter :: follow_hysteresis=0.16d0
+    real(kind=ps) :: follow_reference_x=0d0,follow_reference_y=0d0
+    integer :: follow_move_count=0
 	        real (kind=ps) wing_initial_x_origin,wing_initial_x_spacing,wing_initial_y_origin
 	        parameter (wing_initial_x_origin=0.0d0)
 	        parameter (wing_initial_x_spacing=1.5d0)
@@ -85,12 +91,15 @@ module com_date
 		real (kind=ps) body_rel_a_prev(max_wings_supported),body_rel_v_prev(max_wings_supported),body_rel_s_prev(max_wings_supported)
 		real (kind=ps) body_rel_theta_prev(max_wings_supported),body_rel_temp_theta_prev(max_wings_supported)
 		real (kind=ps) body_extra_v(max_wings_supported),body_extra_s(max_wings_supported),body_extra_pos(max_wings_supported)
+    ! Common vertical motion in finest-level lattice units (a, velocity, displacement).
+    real(kind=ps) :: body_vertical_a=0d0,body_vertical_v=0d0,body_vertical_s=0d0
+    !$acc declare create(body_vertical_a,body_vertical_v,body_vertical_s)
 	real (kind=ps) rr !圆半径
 	real (kind=ps) xc,yc !流场中心坐标
     real (kind=ps) xp,yp !翼型旋转轴的坐标
 
 	!参数的初始化
-	    parameter (ref_freestream = 1)
+	    parameter (ref_freestream = 0)
 	    parameter (motion_source_file = 1)
 	    parameter (motion_source_zmq = 2)
 		    parameter (zmq_cmd_invalid = 0)
@@ -109,7 +118,7 @@ module com_date
 	parameter (f1=0.5d0)
 	parameter (phi=0.5d0*pai)
 	parameter (alpha=0d0)
-	parameter (Re=500.0d0)
+	parameter (Re=100.0d0)
 	parameter (xc=0.0d0,yc=0.0d0)
 	parameter (xp=0.0d0,yp=0.0d0)
 !    parameter (xp1=15.250d0,yp1=7.75d0)
@@ -127,8 +136,11 @@ module com_date
 		integer wing_point_start(max_wings_supported),wing_segment_start(max_wings_supported)
 	    logical closed_boundary
 	    parameter (closed_boundary=.true.)
-		logical solve_dynamic_equations
-		parameter (solve_dynamic_equations=.false.)
+    ! Horizontal motion switch: .true. = shared self-propulsion;
+    ! .false. = prescribed motion. LBM_SELF_PROPELLED=1/0 overrides at startup.
+    logical :: solve_dynamic_equations=.true.
+    ! Independent vertical force-driven switch; override with LBM_VERTICAL_SELF_PROPELLED=1/0.
+    logical :: solve_vertical_dynamics=.false.
 		real (kind=ps) xb0(max_boundary_points),yb0(max_boundary_points)
 		real (kind=ps) xb1(max_boundary_points),yb1(max_boundary_points)
 	    real (kind=ps) xb2(max_boundary_segments),yb2(max_boundary_segments)
@@ -136,7 +148,7 @@ module com_date
 		real (kind=ps) comj(max_boundary_points,2)
 	    integer adjoint_n,adjoint_p(36*max_boundary_points,2),adjoint_wing_id(36*max_boundary_points) !记录边界关联点的数目与序号
 	    !$acc declare create (layer1,gforce,xb0,yb0,xb1,yb1,xb2,yb2,arc_l,comj,adjoint_n,adjoint_p,adjoint_wing_id,wing_point_start,wing_segment_start,b_point1,b_point,b_segment_count)
-		!$acc declare copyin (closed_boundary,solve_dynamic_equations)
+		!$acc declare copyin (closed_boundary,solve_dynamic_equations,solve_vertical_dynamics)
 
     !多松弛法引入的参数
     real (kind=ps) matm(9,9)
@@ -150,7 +162,7 @@ module com_date
     parameter (ifdynamic=0) !是否求解动力学方程
     parameter (solid_den= 10.0d0) !翼的密度
     parameter (ar_airfoil= 0.1d0) !椭圆翼型的长宽比,椭圆翼型时有效
-    parameter (area_airfoil=  6.807946476488794d-2)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式
+    parameter (area_airfoil=  8.167581d-2)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式
     parameter (I_airfoil= 0.01565)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式6.807946476488794d-2
     parameter (fbi=10.0d0) !无量纲弹簧刚度
     parameter (par1=0.0d0) !-fbi/(solid_den*I_airfoil))
@@ -162,6 +174,28 @@ module com_date
     !是否续算
     logical goon
     !$acc declare create (goon)
+contains
+    pure subroutine initial_grid_geometry(ox,oy,nx,ny)
+        real(kind=ps), intent(out) :: ox(max_meshid),oy(max_meshid)
+        integer, intent(out) :: nx(max_meshid),ny(max_meshid)
+        real(kind=ps) :: h,parent_h,xhi,yhi
+        integer :: l
+        do l=1,max_meshid
+            h=mesh_max_scale/2**(l-1)
+            if(l.eq.1) then
+                ox(l)=grid_xmin(l); oy(l)=grid_ymin(l)
+                xhi=grid_xmax(l); yhi=grid_ymax(l)
+            else
+                parent_h=2d0*h
+                ox(l)=ox(l-1)+floor((grid_xmin(l)-ox(l-1))/parent_h+1d-10)*parent_h
+                oy(l)=oy(l-1)+floor((grid_ymin(l)-oy(l-1))/parent_h+1d-10)*parent_h
+                xhi=ox(l-1)+ceiling((grid_xmax(l)-ox(l-1))/parent_h-1d-10)*parent_h
+                yhi=oy(l-1)+ceiling((grid_ymax(l)-oy(l-1))/parent_h-1d-10)*parent_h
+            endif
+            nx(l)=nint((xhi-ox(l))/h)+1
+            ny(l)=nint((yhi-oy(l))/h)+1
+        enddo
+    end subroutine
 end module
     
 module meshtype
@@ -273,6 +307,7 @@ Program LBM
 	    angle_arr=0.0d0
 	    omega_arr=0.0d0
 	    omgac_arr=0.0d0
+	    call reset_vertical_motion()
 	    body_rel_a=0.0d0
 	    body_rel_v=0.0d0
 	    body_rel_s=0.0d0
@@ -343,6 +378,7 @@ Program LBM
 		call read_boundary(mesh(max_meshid))
 		    if(goon.eq..false.)then
 			    !call move_boundary(mesh(max_meshid))
+		        call reset_vertical_motion()
 		        body_rel_a=0.0d0
 		        body_rel_a_prev=0.0d0
 		        body_rel_v=0.0d0
@@ -419,7 +455,7 @@ Program LBM
 			colission_time=colission_time+time_e4-time_s4
 			move_airfoil_time=move_airfoil_time+time_e8-time_s8
 			outer_bc_time=outer_bc_time+time_e9-time_s9
-        ! The four refinement boxes remain fixed in physical coordinates.
+        ! Following of levels 4--6 is handled inside evolution at synchronization.
 	        if(flag2.gt.0) flag2=flag2-1
 			call cpu_time(time_s10)
 	!        call vor_mom_rate(n,mesh)

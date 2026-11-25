@@ -1524,10 +1524,7 @@ subroutine immersed_boundary_Wu(mesh,h)
     real*8,  allocatable :: Workspace(:)
     integer :: devIpiv(max_boundary_segments),devInfo,lwork,stat
     type(cusolverDnHandle) :: h
-    logical if_rk4 !是否采用龙格库塔方法求解动力学方程
-    
     if(myid.eq.0) then
-    if_rk4=.true.
     smooth=1
     
 	!$acc update host(adjoint_n)
@@ -1537,8 +1534,8 @@ subroutine immersed_boundary_Wu(mesh,h)
 
     !$acc enter data create (ub,vb,ustar,vstar,bu,bv,xx1,xx2,as,glx,gly,rho_adj,devIpiv,devInfo)
 
-    !$acc update device (omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v)
-    !$acc kernels present(xb0,yb0,ub,vb,omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v,wing_segment_start,wing_point_start)
+    !$acc update device (omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v,body_vertical_v)
+    !$acc kernels present(xb0,yb0,ub,vb,omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v,body_vertical_v,wing_segment_start,wing_point_start)
     !$acc loop seq
     do wing=1,wing_count
         seg_start=wing_segment_start(wing)
@@ -1548,7 +1545,8 @@ subroutine immersed_boundary_Wu(mesh,h)
             ub(i)=UU*(-omega_arr(wing)*sin(angle_arr(wing))*0.5d0*(xb0(point_start+i-seg_start+1)+xb0(point_start+i-seg_start)) &
                 +omega_arr(wing)*cos(angle_arr(wing))*0.5d0*(yb0(point_start+i-seg_start+1)+yb0(point_start+i-seg_start))+sau_arr(wing))+body_extra_v(wing)
             vb(i)=UU*(-omega_arr(wing)*cos(angle_arr(wing))*0.5d0*(xb0(point_start+i-seg_start+1)+xb0(point_start+i-seg_start)) &
-                -omega_arr(wing)*sin(angle_arr(wing))*0.5d0*(yb0(point_start+i-seg_start+1)+yb0(point_start+i-seg_start))+sbv_arr(wing))
+                -omega_arr(wing)*sin(angle_arr(wing))*0.5d0*(yb0(point_start+i-seg_start+1)+yb0(point_start+i-seg_start))+sbv_arr(wing)) &
+                +body_vertical_v
         enddo
         !$acc end loop
     enddo
@@ -1700,7 +1698,7 @@ subroutine immersed_boundary_Wu(mesh,h)
         i=adjoint_p(k,1)
         j=adjoint_p(k,2)
         x0=(mesh%ox+mesh%scale*dble(i-1)-(xc+wing_initial_x_origin+dble(wing-1)*wing_initial_x_spacing+sa_arr(wing)))/mesh%scale-body_extra_pos(wing)
-        y0=(mesh%oy+mesh%scale*dble(j-1)-(yc+wing_initial_y_origin+sb_arr(wing)))/mesh%scale
+        y0=(mesh%oy+mesh%scale*dble(j-1)-(yc+wing_initial_y_origin+sb_arr(wing)))/mesh%scale-body_vertical_s
         wing_moment(wing)=wing_moment(wing)-x0*temp2+y0*temp1
     enddo
     force=0.0d0
@@ -1721,32 +1719,8 @@ subroutine immersed_boundary_Wu(mesh,h)
         mom2=wing_moment(2)
     endif
 
-    if(myid.eq.0)then
-        if(solve_dynamic_equations.eq..true.)then !动力学方程求解
-            body_rel_a_prev(1)=body_rel_a(1)
-            if(closed_boundary.eq..false.)then
-                body_rel_a(1)=force(1)/(solid_den/(mesh%scale*mesh%scale))
-            else
-                body_rel_a(1)=force(1)/(solid_den*area_airfoil/(mesh%scale*mesh%scale))
-            endif
-            body_rel_v_prev(1)=body_rel_v(1)
-            body_rel_s_prev(1)=body_rel_s(1)
-            body_rel_theta_prev(1)=body_rel_theta(1)
-            body_rel_temp_theta_prev(1)=body_rel_temp_theta(1)
-            if(if_rk4.eq..false.)then
-                body_rel_v(1)=body_rel_a(1)+body_rel_v(1)
-                body_rel_s(1)=body_rel_s(1)+body_rel_v_prev(1)
-                body_rel_pos(1)=body_rel_pos(1)+body_rel_v_prev(1)
-                body_rel_theta(1)=body_rel_theta_prev(1)+body_rel_temp_theta_prev(1)
-                body_rel_temp_theta(1)=body_rel_temp_theta_prev(1)+par1*UU*UU*mesh%scale*mesh%scale*(body_rel_theta(1)+alphad)+ &
-                    par2*(mesh%scale*mesh%scale*mesh%scale*mesh%scale)*mom
-            else
-                call rk4(body_rel_s_prev(1),body_rel_s(1),body_rel_pos(1),body_rel_v_prev(1),body_rel_v(1),body_rel_a(1), &
-                    body_rel_theta_prev(1),body_rel_theta(1),body_rel_temp_theta_prev(1),body_rel_temp_theta(1), &
-                    par1*UU*UU*mesh%scale*mesh%scale,par2*(mesh%scale*mesh%scale*mesh%scale*mesh%scale)) !用四步四级龙格-库塔方法求解动力学方程
-            endif
-        endif
-    endif 
+    ! Translational dynamics is advanced by evolution at a consistent output time,
+    ! after raw forces have been distributed to every MPI rank.
     endif ! rank 0 owns the coupled IBM solve
     call MPI_BCAST(body_rel_a,wing_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
     call MPI_BCAST(body_rel_a_prev,wing_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)

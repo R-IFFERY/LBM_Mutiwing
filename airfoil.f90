@@ -259,7 +259,8 @@ subroutine move_boundary(mesh)
         do i0=point_start,point_start+boundary_points_per_wing-1
             check_x=cos(angle_arr(wing))*xb0(i0)+sin(angle_arr(wing))*yb0(i0) &
                 +wing_initial_x_origin+(wing-1)*wing_initial_x_spacing+sa_arr(wing)+xc+body_extra_s(wing)*mesh%scale
-            check_y=-sin(angle_arr(wing))*xb0(i0)+cos(angle_arr(wing))*yb0(i0)+wing_initial_y_origin+sb_arr(wing)+yc
+            check_y=-sin(angle_arr(wing))*xb0(i0)+cos(angle_arr(wing))*yb0(i0)+wing_initial_y_origin+sb_arr(wing)+yc &
+                +body_vertical_s*mesh%scale
             if(check_x.lt.mesh%ox+margin.or.check_x.gt.mesh%ox+(mesh%Nx-1)*mesh%scale-margin.or. &
                check_y.lt.mesh%oy+margin.or.check_y.gt.mesh%oy+(mesh%Ny-1)*mesh%scale-margin) then
                 if(myid.eq.0) print*, 'Wing',wing,'leaves finest mesh IBM support at time',time,check_x,check_y
@@ -267,8 +268,8 @@ subroutine move_boundary(mesh)
             endif
         enddo
     enddo
-	!$acc update device (angle_arr,sa_arr,sb_arr,body_extra_s,movenum)
-	!$acc kernels present(xb0,yb0,xb1,yb1,xb2,yb2,angle_arr,sa_arr,sb_arr,body_extra_s,mesh,movenum,adjoint_p,adjoint_wing_id,gforce,adjoint_n)
+		!$acc update device (angle_arr,sa_arr,sb_arr,body_extra_s,body_vertical_s,movenum)
+		!$acc kernels present(xb0,yb0,xb1,yb1,xb2,yb2,angle_arr,sa_arr,sb_arr,body_extra_s,body_vertical_s,mesh,movenum,adjoint_p,adjoint_wing_id,gforce,adjoint_n)
 	!$acc loop seq
 	do wing=1,wing_count
 		point_start=wing_point_start(wing)
@@ -277,7 +278,8 @@ subroutine move_boundary(mesh)
 		do i0=point_start,point_start+boundary_points_per_wing-1
 				xb1(i0)=cos(angle_arr(wing))*xb0(i0)+sin(angle_arr(wing))*yb0(i0)+wing_initial_x_origin+dble(wing-1)*wing_initial_x_spacing+sa_arr(wing)+xc &
 				    +body_extra_s(wing)/(1.0d0/mesh%scale)-dble(movenum)*mesh_max_scale
-				yb1(i0)=-sin(angle_arr(wing))*xb0(i0)+cos(angle_arr(wing))*yb0(i0)+wing_initial_y_origin+sb_arr(wing)+yc
+					yb1(i0)=-sin(angle_arr(wing))*xb0(i0)+cos(angle_arr(wing))*yb0(i0)+wing_initial_y_origin+sb_arr(wing)+yc &
+                        +body_vertical_s*mesh%scale
 			enddo
 		!$acc end loop
 		!$acc loop
