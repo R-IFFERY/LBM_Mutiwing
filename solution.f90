@@ -185,7 +185,7 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 	Real (kind=ps), external :: D2Q9feq,distanceq
 
 	integer i,j,k,k1,ip,jp,ip1,jp1,ip2,jp2,sp,ep,setnum,myhavebodyp,havebodyp,n
-	integer m1,m2,m3,cycle1,nforce,l1,l2
+	integer m1,m2,m3,cycle1,nforce,l1,l2,grid_cycle
 	integer cou,numt,row_len,wing,col
 	real (kind=ps) tempf,qr,rhob,ub,vb,total_moment
 	real (kind=ps) force_row(4+12*max_wings_supported),motion_row(1+3*max_wings_supported)
@@ -198,8 +198,9 @@ Subroutine evolution(mesh,cycle1,nforce,h)
     if(cycle1.gt.1) call advance_vertical_motion()
     time=dble(cycle1-1)*(mesh_min_scale*UU)
     call mode
-    call maybe_follow_mesh(mesh,cycle1)
-    call prepare_nested_tick(mesh,cycle1)
+    grid_cycle=cycle1+online_grid_cycle_offset
+    call maybe_follow_mesh(mesh,grid_cycle)
+    call prepare_nested_tick(mesh,grid_cycle)
 	do n=1,size(layer1)
         time=dble(cycle1-1)*(mesh(layer1(1))%scale*UU)
         if(time.ge.0.0d0) then
@@ -230,7 +231,7 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 		call cpu_time(time_e1)
 		call cpu_time(time_s2)
 		call fill_nested_boundary(mesh(max_meshid-1),mesh(max_meshid), &
-            dble(mod(cycle1-1,2))/2d0+0.5d0)
+            dble(mod(grid_cycle-1,2))/2d0+0.5d0)
 		call physical_variables(mesh(max_meshid),l1,l2)
 		call cpu_time(time_e2)
         !call immersed_boundary_suzuki_and_inamuro(mesh(max_meshid))
@@ -303,11 +304,11 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 	            latest_force_row_len=row_len
 	            latest_force_sample_count=latest_force_sample_count+1
 	        endif
-	        if(myid.eq.0.and.(cycle1.gt.cycles)) then
+	        if(myid.eq.0.and.(cycle1.gt.cycles).and..not.online_initializing) then
 	            write(nforce,'(1000f15.8)') force_row(1:row_len)
 	        endif
 	        nforce=102
-		        if((myid.eq.0).and.(cycle1.gt.cycles))then
+		        if((myid.eq.0).and.(cycle1.gt.cycles).and..not.online_initializing)then
 		            motion_row=0.0d0
 		            motion_row(1)=time
 		            col=2
@@ -339,7 +340,7 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 	        endif        
 	    enddo  
 	call cpu_time(time_s9) 
-	call finish_nested_tick(mesh,cycle1)
+	call finish_nested_tick(mesh,grid_cycle)
 	call cpu_time(time_e9)
 end Subroutine
 

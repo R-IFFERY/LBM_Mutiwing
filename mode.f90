@@ -336,7 +336,7 @@ subroutine apply_motion_row(row)
         sbv_arr(wing) = row(col + 7)
         sbac_arr(wing) = row(col + 8)
 
-        if (motion_source_kind.eq.motion_source_file) then
+        if (motion_source_kind.eq.motion_source_file.or.motion_stream_absolute) then
             x_base = wing_initial_x_origin + dble(wing - 1) * wing_initial_x_spacing
             y_base = wing_initial_y_origin
             sa_arr(wing) = sa_arr(wing) - x_base
@@ -348,6 +348,8 @@ subroutine apply_motion_row(row)
             sa_arr(wing) = 0d0
             if (motion_source_kind.eq.motion_source_file) then
                 sa_arr(wing) = motion_table(1,col+3) - x_base
+            else if(motion_stream_absolute) then
+                sa_arr(wing) = motion_stream_initial_row(col+3) - x_base
             endif
             sau_arr(wing) = 0d0
             saac_arr(wing) = 0d0
@@ -356,6 +358,8 @@ subroutine apply_motion_row(row)
             sb_arr(wing) = 0d0
             if (motion_source_kind.eq.motion_source_file) then
                 sb_arr(wing) = motion_table(1,col+6) - y_base
+            else if(motion_stream_absolute) then
+                sb_arr(wing) = motion_stream_initial_row(col+6) - y_base
             endif
             sbv_arr(wing) = 0d0
             sbac_arr(wing) = 0d0
@@ -661,9 +665,23 @@ subroutine mode
     implicit none
 
     real(kind=ps) :: row(max_motion_columns)
+    integer :: wing,col
 
     if (motion_source_kind.eq.motion_source_zmq) then
-        call lookup_stream_motion_row(time, row(1:motion_column_count))
+        if(online_initializing) then
+            row=motion_stream_initial_row
+            row(1)=time
+            do wing=1,wing_count
+                col=2+(wing-1)*motion_columns_per_wing
+                row(col+1:col+2)=0d0
+                row(col+4:col+5)=0d0
+                row(col+7:col+8)=0d0
+            enddo
+        elseif(motion_stream_table_active) then
+            call lookup_motion_row(time,row(1:motion_column_count))
+        else
+            call lookup_stream_motion_row(time,row(1:motion_column_count))
+        endif
         call apply_motion_row(row(1:motion_column_count))
         return
     endif

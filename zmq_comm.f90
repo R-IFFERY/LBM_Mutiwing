@@ -2,6 +2,7 @@ module zmq_comm_mod
     use iso_c_binding, only: c_ptr, c_null_ptr, c_int, c_size_t, c_char, c_null_char, c_loc, c_associated, c_sizeof
     use mpi
     use com_date
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     implicit none
 
     private
@@ -11,6 +12,9 @@ module zmq_comm_mod
     public :: zmq_send_force_reply
     public :: zmq_send_error_reply
     public :: zmq_send_status_reply
+    public :: zmq_prepare_trajectory_reply,zmq_record_trajectory_sample,zmq_send_trajectory_reply
+    real(kind=ps), allocatable, save :: trajectory_samples(:,:)
+    integer, save :: trajectory_sample_count=0
 
     integer, parameter :: zmq_buffer_bytes = 8192
     integer(c_int), parameter :: zmq_rep_socket = 4_c_int
@@ -70,6 +74,13 @@ module zmq_comm_mod
             character(kind=c_char), dimension(*) :: buffer
             integer(c_size_t), value :: buffer_len
             integer(c_int), value :: flags
+            integer(c_int) :: res
+        end function
+
+        function zmq_getsockopt_c(socket,option_name,option_value,option_len) bind(C,name='zmq_getsockopt') result(res)
+            import :: c_ptr,c_int
+            type(c_ptr), value :: socket,option_value,option_len
+            integer(c_int), value :: option_name
             integer(c_int) :: res
         end function
 
@@ -169,7 +180,15 @@ subroutine zmq_receive_command(cmd, row, ok)
         call zmq_recv_text(message, ok)
         if (ok) then
             call parse_command_message(message, cmd, row, ok, error_text)
-            if (.not. ok) call zmq_send_error_reply(trim(error_text))
+            if(ok.and.cmd.eq.zmq_cmd_trajectory) call zmq_receive_trajectory(row,ok,error_text)
+            if(ok.and.zmq_has_more()) then
+                ok=.false.
+                error_text='unexpected extra multipart frame'
+            endif
+            if(.not.ok) then
+                call zmq_drain_frames()
+                call zmq_send_error_reply(trim(error_text))
+            endif
         endif
         if (ok) ok_int = 1
     endif
@@ -178,6 +197,14 @@ subroutine zmq_receive_command(cmd, row, ok)
     call MPI_BCAST(row, max_motion_columns, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
     call MPI_BCAST(ok_int, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
     ok = (ok_int.eq.1)
+    if(ok.and.cmd.eq.zmq_cmd_trajectory) then
+        motion_points=nint(row(2))
+        if(myid.ne.0) then
+            if(allocated(motion_table)) deallocate(motion_table)
+            allocate(motion_table(motion_points,motion_column_count))
+        endif
+        call MPI_BCAST(motion_table,motion_points*motion_column_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
+    endif
 end subroutine
 
 subroutine zmq_send_force_reply()
@@ -261,6 +288,22 @@ subroutine parse_command_message(message, cmd, row, ok, error_text)
         endif
         cmd = zmq_cmd_reset
         ok = .true.
+    case ('RESET_STATE')
+        read(message,*,iostat=ios) keyword,row(1:motion_column_count)
+        if(ios.ne.0.or..not.all(ieee_is_finite(row(1:motion_column_count)))) then
+            error_text='RESET_STATE requires a finite complete motion row'
+            return
+        endif
+        cmd=zmq_cmd_reset_state
+        ok=.true.
+    case ('TRAJECTORY')
+        read(message,*,iostat=ios) keyword,row(1:7)
+        if(ios.ne.0) then
+            error_text='TRAJECTORY requires version rows columns distance direction x_mode y_mode'
+            return
+        endif
+        cmd=zmq_cmd_trajectory
+        ok=.true.
     case ('STEP')
         read(message, *, iostat=ios) keyword, row(1:motion_stream_value_count)
         if (ios.ne.0) then
@@ -361,6 +404,150 @@ subroutine uppercase_ascii(text)
             text(i:i) = achar(code - 32)
         endif
     enddo
+end subroutine
+
+! ZMQ v1 wire format: multipart header + row-major IEEE float64 little-endian data.
+logical function zmq_has_more() result(more)
+    integer(c_int), target :: value
+    integer(c_size_t), target :: value_len
+    integer(c_int) :: rc
+    value=0
+    value_len=c_sizeof(value)
+    rc=zmq_getsockopt_c(zmq_reply_socket,13_c_int,c_loc(value),c_loc(value_len))
+    more=(rc.eq.0_c_int.and.value.ne.0)
+end function
+
+subroutine zmq_drain_frames()
+    character(kind=c_char) :: discard(1)
+    integer(c_int) :: rc
+    do while(zmq_has_more())
+        rc=zmq_recv_c(zmq_reply_socket,discard,1_c_size_t,0_c_int)
+        if(rc.lt.0) exit
+    enddo
+end subroutine
+
+subroutine zmq_receive_trajectory(header,ok,error_text)
+    real(kind=ps), intent(in) :: header(max_motion_columns)
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: error_text
+    character(kind=c_char), allocatable :: payload(:)
+    character(kind=c_char) :: endian(4)
+    integer :: nr,nc,nbytes,i
+    integer(c_int) :: rc
+    real(kind=ps) :: dt
+    ok=.false.
+    error_text='invalid TRAJECTORY v1 header'
+    if(.not.all(ieee_is_finite(header(1:7)))) return
+    if(header(1).ne.1d0.or.header(2).lt.2d0.or.header(2).gt.1000001d0) return
+    if(header(2).ne.aint(header(2)).or.header(3).ne.dble(motion_column_count)) return
+    if(header(4).le.0d0.or.abs(header(5)).ne.1d0) return
+    if((header(6).ne.0d0.and.header(6).ne.1d0).or.(header(7).ne.0d0.and.header(7).ne.1d0)) return
+    if((header(6).eq.1d0).neqv.solve_dynamic_equations) then
+        error_text='horizontal mode mismatch; restart CFD with matching LBM_SELF_PROPELLED'
+        return
+    endif
+    if((header(7).eq.1d0).neqv.solve_vertical_dynamics) then
+        error_text='vertical mode mismatch; restart CFD with matching LBM_VERTICAL_SELF_PROPELLED'
+        return
+    endif
+    endian=transfer(1_c_int,endian)
+    if(iachar(endian(1)).ne.1.or.storage_size(1d0).ne.64) then
+        error_text='TRAJECTORY v1 requires a little-endian float64 host'
+        return
+    endif
+    if(.not.zmq_has_more()) then
+        error_text='TRAJECTORY is missing its binary motion frame'
+        return
+    endif
+    nr=nint(header(2)); nc=motion_column_count
+    nbytes=nr*nc*8
+    allocate(payload(nbytes))
+    rc=zmq_recv_c(zmq_reply_socket,payload,int(nbytes,c_size_t),0_c_int)
+    if(rc.ne.nbytes) then
+        error_text='TRAJECTORY binary payload length mismatch'
+        deallocate(payload)
+        return
+    endif
+    if(allocated(motion_table)) deallocate(motion_table)
+    allocate(motion_table(nr,nc))
+    motion_table=transpose(reshape(transfer(payload,(/0d0/),nr*nc),(/nc,nr/)))
+    deallocate(payload)
+    if(.not.all(ieee_is_finite(motion_table))) then
+        error_text='TRAJECTORY contains nonfinite values'
+        return
+    endif
+    dt=mesh_min_scale*UU
+    do i=1,nr
+        if(abs(motion_table(i,1)/dt-dble(nint(motion_table(i,1)/dt))).gt.1d-6) then
+            error_text='TRAJECTORY times must align with the CFD time step'
+            return
+        endif
+        if(i.gt.1) then
+            if(motion_table(i,1).le.motion_table(i-1,1)) then
+                error_text='TRAJECTORY times must strictly increase'
+                return
+            endif
+        endif
+    enddo
+    if(abs(motion_table(1,1)-latest_force_instant_row(1)).gt.1d-10) then
+        error_text='TRAJECTORY must start at the current CFD time'
+        return
+    endif
+    if(maxval(abs(motion_table(1,:)-motion_stream_target_row(1:nc))).gt.1d-8) then
+        error_text='TRAJECTORY must preserve the preceding position, velocity and acceleration'
+        return
+    endif
+    if((motion_table(nr,1)-motion_table(1,1))/dt.gt.1000000d0) then
+        error_text='TRAJECTORY interval exceeds one million CFD steps'
+        return
+    endif
+    motion_points=nr
+    ok=.true.
+    error_text=''
+end subroutine
+
+subroutine zmq_prepare_trajectory_reply()
+    integer :: capacity,cols
+    if(myid.ne.0) return
+    cols=4+12*wing_count
+    capacity=nint((motion_table(motion_points,1)-motion_table(1,1))/(mesh_min_scale*UU))+2
+    if(allocated(trajectory_samples)) deallocate(trajectory_samples)
+    allocate(trajectory_samples(cols,capacity))
+    trajectory_sample_count=1
+    trajectory_samples(:,1)=latest_force_instant_row(1:cols)
+end subroutine
+
+subroutine zmq_record_trajectory_sample()
+    if(myid.ne.0) return
+    trajectory_sample_count=trajectory_sample_count+1
+    if(trajectory_sample_count.gt.size(trajectory_samples,2)) then
+        print*, 'trajectory force sample capacity exceeded'
+        call MPI_ABORT(MPI_COMM_WORLD,920,ierr)
+    endif
+    trajectory_samples(:,trajectory_sample_count)=latest_force_row(1:4+12*wing_count)
+end subroutine
+
+subroutine zmq_send_trajectory_reply()
+    character(len=256) :: header
+    character(len=48) :: end_text
+    character(kind=c_char), allocatable :: header_c(:),payload(:)
+    integer :: rows,cols,flag,nbytes
+    integer(c_int) :: rc
+    if(myid.ne.0) return
+    rows=trajectory_sample_count; cols=4+12*wing_count
+    flag=0
+    if(x_distance_reached) flag=1
+    write(end_text,'(es24.16)') motion_table(motion_points,1)
+    write(header,'(a,1x,i0,1x,i0,1x,a,1x,i0)') 'TRAJECTORY_FORCE 1',rows,cols,trim(adjustl(end_text)),flag
+    allocate(header_c(len_trim(header)))
+    call copy_to_c_chars(trim(header),header_c)
+    rc=zmq_send_c(zmq_reply_socket,header_c,int(size(header_c),c_size_t),2_c_int)
+    deallocate(header_c)
+    nbytes=rows*cols*8
+    allocate(payload(nbytes))
+    payload=transfer(trajectory_samples(:,1:rows),payload,nbytes)
+    rc=zmq_send_c(zmq_reply_socket,payload,int(nbytes,c_size_t),0_c_int)
+    deallocate(payload)
 end subroutine
 
 end module

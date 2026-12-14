@@ -1,9 +1,10 @@
 subroutine init_motion_runtime()
     use mpi
     use com_date
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     implicit none
 
-    integer :: env_status, tmp_int
+    integer :: env_status, tmp_int, read_status
     character(len=256) :: env_value
 
     motion_source_kind = motion_source_file
@@ -20,6 +21,8 @@ subroutine init_motion_runtime()
     latest_force_row_len = 0
     latest_force_sample_count = 0
     episode_index = 0
+    online_initializing=.false.
+    online_grid_cycle_offset=0
 
     if (myid.eq.0) then
         env_value = ''
@@ -49,6 +52,47 @@ subroutine init_motion_runtime()
                 print*, 'LBM_VERTICAL_SELF_PROPELLED must be 1/0 or TRUE/FALSE'
                 call MPI_ABORT(MPI_COMM_WORLD,914,ierr)
             end select
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_STOP_AT_X_DISTANCE', env_value, status=env_status)
+        if (env_status.eq.0) then
+            call uppercase_ascii_text(env_value)
+            select case(trim(adjustl(env_value)))
+            case('1','TRUE')
+                stop_at_x_distance=.true.
+            case('0','FALSE')
+                stop_at_x_distance=.false.
+            case default
+                print*, 'LBM_STOP_AT_X_DISTANCE must be 1/0 or TRUE/FALSE'
+                call MPI_ABORT(MPI_COMM_WORLD,919,ierr)
+            end select
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_X_STOP_DISTANCE', env_value, status=env_status)
+        if (env_status.eq.0) then
+            read(env_value,*,iostat=read_status) x_stop_distance
+            if(read_status.ne.0) then
+                print*, 'LBM_X_STOP_DISTANCE must be a positive finite number'
+                call MPI_ABORT(MPI_COMM_WORLD,919,ierr)
+            endif
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_X_FORWARD_DIRECTION', env_value, status=env_status)
+        if (env_status.eq.0) then
+            read(env_value,*,iostat=read_status) x_forward_direction
+            if(read_status.ne.0) then
+                print*, 'LBM_X_FORWARD_DIRECTION must be -1 or 1'
+                call MPI_ABORT(MPI_COMM_WORLD,919,ierr)
+            endif
+        endif
+        env_value = ''
+        call get_environment_variable('LBM_ONLINE_INITIAL_HOLD_TIME', env_value, status=env_status)
+        if(env_status.eq.0) then
+            read(env_value,*,iostat=read_status) online_initial_hold_time
+            if(read_status.ne.0) then
+                print*, 'LBM_ONLINE_INITIAL_HOLD_TIME must be finite, nonnegative and aligned to the solver time step'
+                call MPI_ABORT(MPI_COMM_WORLD,921,ierr)
+            endif
         endif
         env_value = ''
         call get_environment_variable('LBM_FOLLOW_MESH', env_value, status=env_status)
@@ -85,6 +129,28 @@ subroutine init_motion_runtime()
     call MPI_BCAST(motion_source_kind, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
     call MPI_BCAST(solve_dynamic_equations, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
     call MPI_BCAST(solve_vertical_dynamics, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(stop_at_x_distance, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(x_stop_distance, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(x_forward_direction, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(online_initial_hold_time,1,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
+    if(.not.ieee_is_finite(online_initial_hold_time)) then
+        if(myid.eq.0) print*, 'LBM_ONLINE_INITIAL_HOLD_TIME must be finite, nonnegative and aligned to the solver time step'
+        call MPI_ABORT(MPI_COMM_WORLD,921,ierr)
+    endif
+    if(online_initial_hold_time.lt.0d0.or. &
+       online_initial_hold_time.gt.dble(huge(1)-1)*mesh_min_scale*UU) then
+        if(myid.eq.0) print*, 'LBM_ONLINE_INITIAL_HOLD_TIME is outside the supported nonnegative range'
+        call MPI_ABORT(MPI_COMM_WORLD,921,ierr)
+    endif
+    if(abs(online_initial_hold_time-dble(nint(online_initial_hold_time/(mesh_min_scale*UU)))*mesh_min_scale*UU).gt.1d-10) then
+        if(myid.eq.0) print*, 'LBM_ONLINE_INITIAL_HOLD_TIME must align with the solver time step'
+        call MPI_ABORT(MPI_COMM_WORLD,921,ierr)
+    endif
+    if(.not.ieee_is_finite(x_stop_distance).or.x_stop_distance.le.0d0.or. &
+       abs(x_forward_direction).ne.1) then
+        if(myid.eq.0) print*, 'X stop distance must be positive and finite; forward direction must be -1 or 1'
+        call MPI_ABORT(MPI_COMM_WORLD,919,ierr)
+    endif
     call MPI_BCAST(follow_mesh, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
     !$acc update device(solve_dynamic_equations,solve_vertical_dynamics)
     if ((solve_dynamic_equations.or.solve_vertical_dynamics).and. &
@@ -116,6 +182,10 @@ subroutine init_motion_runtime()
         if (motion_source_kind.eq.motion_source_zmq) then
             print*, 'ZeroMQ endpoint:', trim(zmq_endpoint)
             print*, 'ZeroMQ flow output mode: explicit SAVE command'
+            print*, 'Online fixed-pose initial hold time:',online_initial_hold_time
+            if(stop_at_x_distance.and.solve_dynamic_equations) then
+                print*, 'Online x distance stop enabled: distance=',x_stop_distance,' direction=',x_forward_direction
+            endif
         endif
     endif
 end subroutine
@@ -132,7 +202,7 @@ subroutine run_zmq_driver(mesh, h)
     type(mesh_dat) mesh(max_meshid)
     type(cusolverDnHandle) :: h
 
-    integer :: n, nforce, flag2, cmd
+    integer :: n, nforce, flag2, cmd, pending_reset_cmd
     logical :: ok, stop_requested, have_pending_reset, pending_flow_output
     real(kind=ps) :: row(max_motion_columns), pending_reset_row(max_motion_columns), next_row(max_motion_columns)
     character(len=256) :: error_text
@@ -144,6 +214,7 @@ subroutine run_zmq_driver(mesh, h)
     have_pending_reset = .false.
     pending_flow_output = .false.
     pending_reset_row = 0.0d0
+    pending_reset_cmd = zmq_cmd_reset
 
     call zmq_comm_initialize()
     if (myid.eq.0) print*, 'ZeroMQ 仿真进程已启动，等待 RESET / STEP / STOP'
@@ -153,7 +224,7 @@ subroutine run_zmq_driver(mesh, h)
             call zmq_receive_command(cmd, row, ok)
             if (.not. ok) cycle
         else
-            cmd = zmq_cmd_reset
+            cmd = pending_reset_cmd
             row = pending_reset_row
             have_pending_reset = .false.
         endif
@@ -169,7 +240,7 @@ subroutine run_zmq_driver(mesh, h)
             cycle
         endif
 
-        if (cmd.ne.zmq_cmd_reset) then
+        if (cmd.ne.zmq_cmd_reset.and.cmd.ne.zmq_cmd_reset_state) then
             call zmq_send_error_reply('online mode requires RESET before STEP')
             cycle
         endif
@@ -181,10 +252,11 @@ subroutine run_zmq_driver(mesh, h)
 
         episode_index = episode_index + 1
         episode_flow_output_dir = ''
-        motion_stream_start_row = 0.0d0
-        motion_stream_target_row = 0.0d0
-        motion_stream_start_row(1) = row(1)
-        motion_stream_target_row(1) = row(1)
+        motion_stream_table_active=.false.
+        motion_stream_absolute=(cmd.eq.zmq_cmd_reset_state)
+        motion_stream_initial_row=row
+        motion_stream_start_row = row
+        motion_stream_target_row = row
         motion_stream_ready = .true.
         motion_end_time = row(1)
         latest_force_row = 0.0d0
@@ -194,6 +266,7 @@ subroutine run_zmq_driver(mesh, h)
 
         call open_zmq_episode_outputs()
         call reset_zmq_episode(mesh, n, flag2, pending_flow_output)
+        call hold_initial_zmq_flow(mesh,n,nforce,h,flag2,pending_flow_output)
         call reset_force_reply_average()
         call advance_zmq_segment(mesh, n, nforce, h, flag2, pending_flow_output, row(1), ok, error_text)
         if (.not. ok) then
@@ -214,7 +287,8 @@ subroutine run_zmq_driver(mesh, h)
                 exit
             endif
 
-            if (cmd.eq.zmq_cmd_reset) then
+            if (cmd.eq.zmq_cmd_reset.or.cmd.eq.zmq_cmd_reset_state) then
+                pending_reset_cmd = cmd
                 pending_reset_row = row
                 have_pending_reset = .true.
                 exit
@@ -230,11 +304,49 @@ subroutine run_zmq_driver(mesh, h)
                 cycle
             endif
 
+            if(cmd.eq.zmq_cmd_trajectory) then
+                if(x_distance_reached) then
+                    call zmq_send_error_reply('x travel limit reached; send RESET_STATE or STOP')
+                    cycle
+                endif
+                if(.not.motion_stream_absolute) then
+                    call zmq_send_error_reply('TRAJECTORY requires RESET_STATE before use')
+                    cycle
+                endif
+                stop_at_x_distance=solve_dynamic_equations
+                x_stop_distance=row(4)
+                x_forward_direction=nint(row(5))
+                motion_stream_table_active=.true.
+                motion_loaded=.true.
+                motion_index=1
+                motion_stream_start_row=0d0
+                motion_stream_target_row=0d0
+                motion_stream_start_row(1:motion_column_count)=motion_table(1,:)
+                motion_stream_target_row(1:motion_column_count)=motion_table(motion_points,:)
+                motion_end_time=motion_table(motion_points,1)
+                call zmq_prepare_trajectory_reply()
+                call reset_force_reply_average()
+                call advance_zmq_segment(mesh,n,nforce,h,flag2,pending_flow_output,motion_end_time,ok,error_text)
+                if(.not.ok) then
+                    call zmq_send_error_reply(trim(error_text))
+                    cycle
+                endif
+                call finalize_force_reply_average()
+                call zmq_send_trajectory_reply()
+                cycle
+            endif
+
             if (cmd.ne.zmq_cmd_step) then
                 call zmq_send_error_reply('expected STEP, SAVE, RESET or STOP')
                 cycle
             endif
 
+            if(x_distance_reached) then
+                call zmq_send_error_reply('x travel limit reached; send SAVE, RESET or STOP')
+                cycle
+            endif
+
+            motion_stream_table_active=.false.
             motion_stream_start_row = motion_stream_target_row
             next_row = 0.0d0
             call build_stream_target_row(motion_stream_start_row(1:motion_column_count), row(1), row(1:motion_stream_value_count), &
@@ -275,6 +387,8 @@ subroutine reset_zmq_episode(mesh, n, flag2, pending_flow_output)
     integer, intent(out) :: n, flag2
     logical, intent(out) :: pending_flow_output
 
+    online_initializing=.false.
+    online_grid_cycle_offset=0
     n = 1
     call init(mesh)
     call read_boundary(mesh(max_meshid))
@@ -305,6 +419,7 @@ subroutine reset_zmq_episode(mesh, n, flag2, pending_flow_output)
     latest_force_row_len = 0
     latest_force_sample_count = 0
     call update_body_extra_from_rel()
+    call reset_x_distance_stop()
 
     movenum = 0
     flag2 = 1
@@ -320,6 +435,44 @@ subroutine reset_zmq_episode(mesh, n, flag2, pending_flow_output)
     !$acc update device (body_extra_v,body_extra_s,body_extra_pos)
     !$acc update device (xb0,yb0,xb1,yb1,xb2,yb2,arc_l,adjoint_n,adjoint_p)
     !$acc update device (mom,mom2,movenum,pm1,pm2)
+end subroutine
+
+subroutine hold_initial_zmq_flow(mesh,n,nforce,h,flag2,pending_flow_output)
+    use com_date
+    use meshtype
+    use cusolverDn
+    implicit none
+    type(mesh_dat) :: mesh(max_meshid)
+    type(cusolverDnHandle) :: h
+    integer, intent(inout) :: n,flag2
+    integer, intent(in) :: nforce
+    logical, intent(inout) :: pending_flow_output
+    logical :: dynamic_x,dynamic_y
+    integer :: steps
+
+    steps=nint(online_initial_hold_time/(mesh_min_scale*UU))
+    if(steps.eq.0) return
+    dynamic_x=solve_dynamic_equations
+    dynamic_y=solve_vertical_dynamics
+    online_initializing=.true.
+    solve_dynamic_equations=.false.
+    solve_vertical_dynamics=.false.
+    !$acc update device(solve_dynamic_equations,solve_vertical_dynamics)
+    if(myid.eq.0) print*, 'Online initial hold begins: fixed pose, fluid steps=',steps
+    do while(n.le.steps)
+        call run_zmq_time_step(mesh,n,nforce,h,flag2,pending_flow_output)
+    enddo
+    online_initializing=.false.
+    solve_dynamic_equations=dynamic_x
+    solve_vertical_dynamics=dynamic_y
+    !$acc update device(solve_dynamic_equations,solve_vertical_dynamics)
+    ! Preserve the multilevel phase, including a hold ending inside a coarse step.
+    ! Public motion time restarts at zero; fluid distributions are retained.
+    online_grid_cycle_offset=steps
+    n=1
+    time=0d0
+    call reset_x_distance_stop()
+    if(myid.eq.0) print*, 'Online initial hold complete; formal motion starts at t=0'
 end subroutine
 
 subroutine reset_force_reply_average()
@@ -344,13 +497,41 @@ subroutine finalize_force_reply_average()
         return
     endif
 
+    latest_force_instant_row=latest_force_row
     avg_end_col = min(latest_force_row_len, 1 + 3 * wing_count + 3)
     do i = 2, avg_end_col
         latest_force_row(i) = latest_force_sum_row(i) / dble(latest_force_sample_count)
     enddo
 
-    ! Keep the segment end time and the last-step motion columns.
-    latest_force_row(1) = motion_end_time
+    ! Keep the actual last sample time and motion, including an early return.
+end subroutine
+
+subroutine reset_x_distance_stop()
+    use com_date
+    implicit none
+
+    x_distance_reached=.false.
+    x_stop_origin=body_extra_s(1)*mesh_min_scale
+end subroutine
+
+subroutine check_x_distance_stop()
+    use mpi
+    use com_date
+    implicit none
+
+    real(kind=ps) :: distance
+
+    if(.not.stop_at_x_distance.or..not.solve_dynamic_equations) return
+    ! Shared rigid translation: use displacement, independent of initial wing spacing
+    ! and moving-grid origins. Rank 0 decides, then every rank exits the same step.
+    if(myid.eq.0.and..not.x_distance_reached) then
+        distance=dble(x_forward_direction)*(body_extra_s(1)*mesh_min_scale-x_stop_origin)
+        if(distance.ge.x_stop_distance) then
+            x_distance_reached=.true.
+            print*, 'Online x travel limit reached at time',time,' forward displacement=',distance
+        endif
+    endif
+    call MPI_BCAST(x_distance_reached,1,MPI_LOGICAL,0,MPI_COMM_WORLD,ierr)
 end subroutine
 
 subroutine save_current_flow_output(mesh, n, flag2, ok, status_text)
@@ -384,6 +565,7 @@ subroutine save_current_flow_output(mesh, n, flag2, ok, status_text)
 end subroutine
 
 subroutine advance_zmq_segment(mesh, n, nforce, h, flag2, pending_flow_output, target_time, ok, error_text)
+    use zmq_comm_mod, only: zmq_record_trajectory_sample
     use cublas
     use cusolverDn
     use com_date
@@ -404,6 +586,10 @@ subroutine advance_zmq_segment(mesh, n, nforce, h, flag2, pending_flow_output, t
 
     ok = .false.
     error_text = ''
+    if(x_distance_reached) then
+        error_text = 'x travel limit reached; send SAVE, RESET or STOP'
+        return
+    endif
     solver_dt = mesh_min_scale * UU
     if (solver_dt.le.0.0d0) then
         error_text = '求解器时间步无效'
@@ -425,6 +611,12 @@ subroutine advance_zmq_segment(mesh, n, nforce, h, flag2, pending_flow_output, t
 
     do while (n.le.target_cycle)
         call run_zmq_time_step(mesh, n, nforce, h, flag2, pending_flow_output)
+        if(motion_stream_table_active) call zmq_record_trajectory_sample()
+        call check_x_distance_stop()
+        if(x_distance_reached) then
+            motion_end_time=dble(n-2)*solver_dt
+            exit
+        endif
     enddo
 
     ok = .true.
@@ -452,7 +644,11 @@ subroutine run_zmq_time_step(mesh, n, nforce, h, flag2, pending_flow_output)
     ! Synchronized mesh following is handled inside evolution.
     if (flag2.gt.0) flag2 = flag2 - 1
     if ((myid.eq.0).and.(mod(n,100).eq.0)) then
-        print*, '在线模式已迭代', n, '步，误差为：', err
+        if(online_initializing) then
+            print*, 'Online initial hold elapsed=',dble(n)*mesh_min_scale*UU,' / ',online_initial_hold_time
+        else
+            print*, '在线模式已迭代', n, '步，误差为：', err
+        endif
     endif
 
     n = n + 1

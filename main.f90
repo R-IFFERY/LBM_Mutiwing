@@ -9,7 +9,7 @@ module com_date
 	parameter (pai=3.1415926535897932384626433832795d0)
 	parameter (Q=9) 
 	real (kind=ps) UU !最外层的流体格子速度
-	parameter (UU=0.01d0)
+	parameter (UU=0.02d0)
 	integer e(Q,2)
 	real (kind=ps) w(Q)
 		integer max_wings_supported,wing_count,motion_columns_per_wing,max_motion_columns !翼数量相关参数
@@ -29,13 +29,22 @@ module com_date
 	integer max_meshid
 	parameter (max_meshid=6)
 			real (kind=ps) mesh_max_scale !最外层网格尺寸
-			parameter (mesh_max_scale=0.32d0)
+			parameter (mesh_max_scale=0.32d0) !六层间距: 0.32,0.16,0.08,0.04,0.02,0.01
     real(kind=ps), parameter :: mesh_min_scale=mesh_max_scale/2**(max_meshid-1)
     ! Requested bounds. initial_grid_geometry expands child bounds to parent nodes.
-    real(kind=ps), parameter :: grid_xmin(max_meshid)=(/-18d0,-16d0,-14d0,-4d0,-2d0,-1d0/)
-    real(kind=ps), parameter :: grid_xmax(max_meshid)=(/ 22d0, 14d0, 10d0, 8d0, 6d0, 4d0/)
-    real(kind=ps), parameter :: grid_ymin(max_meshid)=(/-12d0,-10d0, -8d0,-5d0,-3d0,-1.5d0/)
-    real(kind=ps), parameter :: grid_ymax(max_meshid)=(/ 12d0, 10d0,  8d0, 5d0, 3d0, 1.5d0/)
+!    real(kind=ps), parameter :: grid_xmin(max_meshid)=(/-18d0,-18d0,-16d0,-4d0,-2d0,-1d0/)
+!    real(kind=ps), parameter :: grid_xmax(max_meshid)=(/ 22d0, 14d0, 10d0, 8d0, 6d0, 4d0/)
+!    real(kind=ps), parameter :: grid_ymin(max_meshid)=(/-12d0,-10d0, -8d0,-5d0,-3d0,-1.5d0/)
+!    real(kind=ps), parameter :: grid_ymax(max_meshid)=(/ 12d0, 10d0,  8d0, 5d0, 3d0, 1.5d0/)
+!	real(kind=ps), parameter :: grid_xmin(max_meshid) = (/ -172d0, -160d0, -150d0, -4d0, -2d0, -1d0 /)
+!	real(kind=ps), parameter :: grid_xmax(max_meshid) = (/   28d0,   20d0,   12d0,  8d0,  4d0,  2d0 /)
+!	real(kind=ps), parameter :: grid_ymin(max_meshid) = (/  -16d0,  -10d0,   -6d0, -4d0, -2d0, -1d0 /)
+!	real(kind=ps), parameter :: grid_ymax(max_meshid) = (/   16d0,   10d0,    6d0,  4d0,  2d0,  1d0 /)
+	real(kind=ps), parameter :: grid_xmin(max_meshid) = (/ -36d0, -32d0, -28d0, -4d0, -2d0, -1d0 /)
+	real(kind=ps), parameter :: grid_xmax(max_meshid) = (/  24d0,  16d0,  10d0,  8d0,  4d0,  2d0 /)
+	real(kind=ps), parameter :: grid_ymin(max_meshid) = (/ -16d0, -12d0,  -8d0, -4d0, -2d0, -1d0 /)
+	real(kind=ps), parameter :: grid_ymax(max_meshid) = (/  16d0,  12d0,   8d0,  4d0,  2d0,  1d0 /)
+
     integer, parameter :: first_moving_level=4
     logical :: follow_mesh=.true.,follow_reference_ready=.false.
     real(kind=ps), parameter :: follow_hysteresis=0.16d0
@@ -99,7 +108,12 @@ module com_date
     real (kind=ps) xp,yp !翼型旋转轴的坐标
 
 	!参数的初始化
-	    parameter (ref_freestream = 0)
+	    ! ZMQ protocol v1: complete motion rows over a multipart binary message.
+    integer, parameter :: zmq_cmd_trajectory=5,zmq_cmd_reset_state=6
+    logical :: motion_stream_table_active=.false.,motion_stream_absolute=.false.
+    real(kind=ps) :: motion_stream_initial_row(max_motion_columns)=0d0
+    real(kind=ps) :: latest_force_instant_row(4+12*max_wings_supported)=0d0
+    parameter (ref_freestream = 0)
 	    parameter (motion_source_file = 1)
 	    parameter (motion_source_zmq = 2)
 		    parameter (zmq_cmd_invalid = 0)
@@ -118,7 +132,7 @@ module com_date
 	parameter (f1=0.5d0)
 	parameter (phi=0.5d0*pai)
 	parameter (alpha=0d0)
-	parameter (Re=100.0d0)
+	parameter (Re=500.0d0)
 	parameter (xc=0.0d0,yc=0.0d0)
 	parameter (xp=0.0d0,yp=0.0d0)
 !    parameter (xp1=15.250d0,yp1=7.75d0)
@@ -141,6 +155,14 @@ module com_date
     logical :: solve_dynamic_equations=.true.
     ! Independent vertical force-driven switch; override with LBM_VERTICAL_SELF_PROPELLED=1/0.
     logical :: solve_vertical_dynamics=.false.
+    ! Online self-propulsion: optionally finish an episode at a signed x displacement.
+    logical :: stop_at_x_distance=.false.,x_distance_reached=.false.
+    real(kind=ps) :: x_stop_distance=20d0,x_stop_origin=0d0
+    integer :: x_forward_direction=-1 ! -1: negative x is forward; +1: positive x.
+    ! Online RESET: evolve fluid around a fixed initial pose before motion t=0.
+    real(kind=ps) :: online_initial_hold_time=1d0
+    logical :: online_initializing=.false.
+    integer :: online_grid_cycle_offset=0
 		real (kind=ps) xb0(max_boundary_points),yb0(max_boundary_points)
 		real (kind=ps) xb1(max_boundary_points),yb1(max_boundary_points)
 	    real (kind=ps) xb2(max_boundary_segments),yb2(max_boundary_segments)
@@ -162,7 +184,7 @@ module com_date
     parameter (ifdynamic=0) !是否求解动力学方程
     parameter (solid_den= 10.0d0) !翼的密度
     parameter (ar_airfoil= 0.1d0) !椭圆翼型的长宽比,椭圆翼型时有效
-    parameter (area_airfoil=  8.167581d-2)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式
+    parameter (area_airfoil=  8.1676d-2)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式
     parameter (I_airfoil= 0.01565)!0.25d0*pai*ar_airfoil) !椭圆的面积,椭圆翼型时，用该注释前面的表达式6.807946476488794d-2
     parameter (fbi=10.0d0) !无量纲弹簧刚度
     parameter (par1=0.0d0) !-fbi/(solid_den*I_airfoil))
