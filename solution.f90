@@ -187,6 +187,9 @@ Subroutine evolution(mesh,cycle1,nforce,h)
 	integer i,j,k,k1,ip,jp,ip1,jp1,ip2,jp2,sp,ep,setnum,myhavebodyp,havebodyp,n
 	integer m1,m2,m3,cycle1,nforce,l1,l2,grid_cycle
 	integer cou,numt,row_len,wing,col
+    logical :: reuse_ibm
+    real(kind=ps) :: geometry(4*wing_count+5)
+    real(kind=ps), save :: last_hold_geometry(4*wing_count+5)
 	real (kind=ps) tempf,qr,rhob,ub,vb,total_moment
 	real (kind=ps) force_row(4+12*max_wings_supported),motion_row(1+3*max_wings_supported)
 	type(cusolverDnHandle) :: h
@@ -201,6 +204,17 @@ Subroutine evolution(mesh,cycle1,nforce,h)
     grid_cycle=cycle1+online_grid_cycle_offset
     call maybe_follow_mesh(mesh,grid_cycle)
     call prepare_nested_tick(mesh,grid_cycle)
+    ! Only a fixed-pose online hold may reuse the node list and LU factors.
+    ! RESET starts at cycle 1. A mesh shift or restart clears adjoint_n.
+    ! Check actual geometry without a tolerance, even during a hold.
+    reuse_ibm=.false.
+    if(online_initializing) then
+        geometry=(/angle_arr(1:wing_count),sa_arr(1:wing_count),sb_arr(1:wing_count), &
+                   body_extra_s(1:wing_count),body_vertical_s,dble(movenum), &
+                   mesh(max_meshid)%ox,mesh(max_meshid)%oy,mesh(max_meshid)%scale/)
+        if(cycle1.gt.1.and.adjoint_n.gt.0) reuse_ibm=all(geometry.eq.last_hold_geometry)
+        last_hold_geometry=geometry
+    endif
 	do n=1,size(layer1)
         time=dble(cycle1-1)*(mesh(layer1(1))%scale*UU)
         if(time.ge.0.0d0) then
@@ -208,7 +222,7 @@ Subroutine evolution(mesh,cycle1,nforce,h)
             !omega_arr(1)=-body_rel_temp_theta(1)/(mesh(layer1(1))%scale*UU)
             !omgac_arr(1)=-(par1*body_rel_theta(1)+par2*mom/(UU*UU*(1.0d0/(mesh(layer1(1))%scale*mesh(layer1(1))%scale))))
             call cpu_time(time_s8)       
-            call move_boundary(mesh(max_meshid))
+            if(.not.reuse_ibm) call move_boundary(mesh(max_meshid))
 			call cpu_time(time_e8)
         endif
 		if(myid.eq.0) then
@@ -237,7 +251,7 @@ Subroutine evolution(mesh,cycle1,nforce,h)
         !call immersed_boundary_suzuki_and_inamuro(mesh(max_meshid))
 		call cpu_time(time_s3)
         call collect_ibm_velocity(mesh(max_meshid))
-		call immersed_boundary_wu(mesh(max_meshid),h)
+        call immersed_boundary_wu(mesh(max_meshid),h,reuse_ibm)
         call distribute_ibm_velocity(mesh(max_meshid))
         call update_horizontal_acceleration(sum(wing_force(1:wing_count,1)),mesh(max_meshid)%scale)
         call update_vertical_acceleration(sum(wing_force(1:wing_count,2)),mesh(max_meshid)%scale)
@@ -523,7 +537,7 @@ Subroutine colission(mesh,sp,ep,l1,l2)
 	!$acc routine (distanceq) seq
 	!$acc routine (matmulvoc) seq
 
-	!$acc kernels present(mesh,gforce) create(gfx,gfy,ut,vt,rt)
+	!$acc kernels present(mesh,gforce)
 	!$acc loop independent private (temp,temp1,fp,ut,vt,rt,gfx,gfy)
 	do j=2,mesh%Ny-1
 		!$acc loop independent

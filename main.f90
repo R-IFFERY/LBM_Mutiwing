@@ -22,6 +22,9 @@ module com_date
 		parameter (boundary_segments_per_wing=boundary_points_per_wing-1)
 		parameter (max_boundary_points=boundary_points_per_wing*max_wings_supported)
 		parameter (max_boundary_segments=boundary_segments_per_wing*max_wings_supported)
+    ! A segment can reach six nodes per axis when both endpoints at +/-2.5h
+    ! are included. Overlapping supports only reduce the distinct node count.
+    integer, parameter :: ibm_node_capacity=6*6*boundary_segments_per_wing*wing_count
 		real (kind=ps) myforce(2),force(2),force1(2),force2(2),mom,rho0,err,mom2,pm1,pm2
 		real (kind=ps) wing_force(max_wings_supported,2),wing_moment(max_wings_supported)
 	integer bc_num !选择物面边界条件的类型:1.非平衡外推(Guo-Zheng-Shi),2.插值反弹格式(Lallemand-Luo),3.插值反弹格式(Yu-Mei-shyy),4.浸润边界法(基于Wang et al.)
@@ -56,6 +59,7 @@ module com_date
 	        parameter (wing_initial_y_origin=0.0d0)
 		integer output_stride_x,output_stride_y !流场输出抽样步长，仅影响输出文件密度，不影响仿真网格
 		parameter (output_stride_x=2,output_stride_y=2)
+    integer, parameter :: error_report_interval=100
 	integer cycles !开始记录力与运动的时间步
 	real (kind=ps) time_s1,time_e1,time_s2,time_e2,time_s3,time_e3,time_s4,time_e4,time_s5,time_e5,time_s6,time_e6,time_s7,time_e7,time_s8,time_e8,time_s9,time_e9,time_s10,time_e10,time_s11,time_e11
 		!$acc declare create (e,w,myforce,force,force1,mom,pm1,force2,mom2,pm2,rho0,err,cycles,time_s1,time_e1,wing_force,wing_moment)
@@ -168,8 +172,11 @@ module com_date
 	    real (kind=ps) xb2(max_boundary_segments),yb2(max_boundary_segments)
 		real (kind=ps) arc_l(max_boundary_segments)
 		real (kind=ps) comj(max_boundary_points,2)
-	    integer adjoint_n,adjoint_p(36*max_boundary_points,2),adjoint_wing_id(36*max_boundary_points) !记录边界关联点的数目与序号
-	    !$acc declare create (layer1,gforce,xb0,yb0,xb1,yb1,xb2,yb2,arc_l,comj,adjoint_n,adjoint_p,adjoint_wing_id,wing_point_start,wing_segment_start,b_point1,b_point,b_segment_count)
+    ! The segment bounds and node indices cross the device boundary.
+    ! Node ownership is needed only for the ordered force sum on the host.
+    integer :: ibm_bounds(4,wing_count*boundary_segments_per_wing)
+    integer :: adjoint_n,adjoint_p(ibm_node_capacity,2),adjoint_wing_id(ibm_node_capacity)
+	    !$acc declare create (layer1,gforce,xb0,yb0,xb1,yb1,xb2,yb2,arc_l,comj,adjoint_n,adjoint_p,ibm_bounds,wing_point_start,wing_segment_start,b_point1,b_point,b_segment_count)
 		!$acc declare copyin (closed_boundary,solve_dynamic_equations,solve_vertical_dynamics)
 
     !多松弛法引入的参数
@@ -197,6 +204,12 @@ module com_date
     logical goon
     !$acc declare create (goon)
 contains
+    pure logical function iteration_report_due(n)
+        integer, intent(in) :: n
+        ! Every rank must enter the error reductions on the same step.
+        iteration_report_due = n.ge.2 .and. mod(n,error_report_interval).eq.0
+    end function
+
     pure subroutine initial_grid_geometry(ox,oy,nx,ny)
         real(kind=ps), intent(out) :: ox(max_meshid),oy(max_meshid)
         integer, intent(out) :: nx(max_meshid),ny(max_meshid)
@@ -258,6 +271,7 @@ Program LBM
 		integer i,j,k,ip,jp,n,nmax,nforce,flag1,flag2,stat
 		integer gpu_count,gpu_id
 		integer save_second,nsave
+    logical :: report_step
 	    real (kind=ps) cpu_ts,cpu_ts1,cpu_es1,cpu_es2,cpu_es3,ansstime
 		real (kind=ps) streaming_time,ph_time,colission_time,bc_time,bc1_time,bc2_time,bc3_time,move_mesh_time,move_airfoil_time,outer_bc_time,vor_time
 	    real (kind=ps) solver_dt
@@ -312,6 +326,8 @@ Program LBM
 	    b_point1=boundary_points_per_wing
 	    b_point=wing_count*boundary_points_per_wing
 	    b_segment_count=wing_count*boundary_segments_per_wing
+    ! The coupled IBM solve belongs to rank 0, across all online episodes.
+    if(myid.eq.0) call init_ibm_workspace(h)
 	    do i=1,max_wings_supported
 	        wing_point_start(i)=0
 	        wing_segment_start(i)=0
@@ -436,7 +452,7 @@ Program LBM
 		comj=0.0d0
 		!$acc update device (mesh)
 		!$acc update device (myid,numprocs,leftpro,rightpro,layer1,matm,inversematm,e,w,gforce,comj,wing_force,wing_moment) 
-			!$acc update device (b_point1,b_point,b_segment_count,wing_point_start,wing_segment_start,adjoint_wing_id)
+			!$acc update device (b_point1,b_point,b_segment_count,wing_point_start,wing_segment_start)
 		!$acc update device (sb_arr,sbv_arr,sbac_arr,sa_arr,sau_arr,saac_arr,angle_arr,omega_arr,omgac_arr)
 		!$acc update device (body_rel_a,body_rel_v,body_rel_s,body_rel_pos,body_rel_theta,body_rel_temp_theta)
 		!$acc update device (body_rel_a_prev,body_rel_v_prev,body_rel_s_prev,body_rel_theta_prev,body_rel_temp_theta_prev)
@@ -462,10 +478,13 @@ Program LBM
 				time=dble(n-1)*(mesh_min_scale*UU)
 			if(time.gt.motion_end_time+1.0d-12) exit
 			call MPI_BARRIER(MPI_COMM_WORLD,ierr)
-			call cpu_time(cpu_ts1)
-			if(n.ge.2) call erranalysis(mesh,n)
-			call cpu_time(cpu_es1)
-			ansstime=ansstime+cpu_es1-cpu_ts1
+            report_step=iteration_report_due(n)
+            if(report_step) then
+                call cpu_time(cpu_ts1)
+                call erranalysis(mesh,n)
+                call cpu_time(cpu_es1)
+                ansstime=ansstime+(cpu_es1-cpu_ts1)
+            endif
 			call evolution(mesh,n,nforce,h)
 	!		print*,n
 			streaming_time=streaming_time+time_e1-time_s1
@@ -483,9 +502,7 @@ Program LBM
 	!        call vor_mom_rate(n,mesh)
 			call cpu_time(time_e10)
 			vor_time=vor_time+time_e10-time_s10
-			if(myid.eq.0) then
-				if (mod(n,100).eq.0) print*,"已迭代",n,"步，误差为：",err
-	        endif
+            if(myid.eq.0.and.report_step) print*,"已迭代",n,"步，误差为：",err
 
         ! Offline fixed-time snapshots (completed flow time = n*solver_dt).
         flag1=0
@@ -526,6 +543,7 @@ Program LBM
 	else
 	    call run_zmq_driver(mesh,h)
 	endif
+    if(myid.eq.0) call free_ibm_workspace()
 	stat = cusolverDnDestroy(h)
 !	call output(n)
 	call MPI_FINALIZE(rc)	

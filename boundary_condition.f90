@@ -1509,32 +1509,79 @@ subroutine immersed_boundary_suzuki_and_inamuro(mesh)
 
 end
 
-subroutine immersed_boundary_Wu(mesh,h)
+! Rank 0 owns these buffers for the lifetime of the cuSOLVER handle.
+! Only fixed-pose hold steps may retain xx1, xx2 and the pivoted LU in as.
+module ibm_workspace
+    use com_date, only: ps
+    implicit none
+    private :: ps
+    real(kind=ps), allocatable :: ub(:),vb(:),bu(:),bv(:),ustar(:),vstar(:),glx(:),gly(:),rho_adj(:)
+    real(kind=ps), allocatable :: xx1(:,:),xx2(:,:),as(:,:),workspace(:)
+    integer, allocatable :: devIpiv(:)
+    integer :: devInfo
+end module ibm_workspace
+
+subroutine init_ibm_workspace(h)
+    use mpi
+    use cusolverDn
+    use com_date, only: b_segment_count,ibm_node_capacity,ierr
+    use ibm_workspace
+    implicit none
+    type(cusolverDnHandle) :: h
+    integer :: m,n,lwork,stat
+
+    m=b_segment_count
+    n=ibm_node_capacity
+    allocate(ub(m),vb(m),bu(m),bv(m),ustar(n),vstar(n),glx(n),gly(n),rho_adj(n), &
+             xx1(m,n),xx2(n,m),as(m,m),devIpiv(m),stat=stat)
+    if(stat.ne.0) then
+        write(*,*) 'IBM workspace allocation failed: segments=',m,' capacity=',n,' status=',stat
+        call MPI_ABORT(MPI_COMM_WORLD,906,ierr)
+    endif
+    !$acc enter data create(ub,vb,bu,bv,ustar,vstar,glx,gly,rho_adj,xx1,xx2,as,devIpiv,devInfo)
+    ! The segment count fixes the LU matrix order for the entire run.
+    lwork=0
+    !$acc host_data use_device(as)
+    stat=cusolverDnDgetrf_bufferSize(h,m,m,as,m,lwork)
+    !$acc end host_data
+    if(stat.ne.0.or.lwork.le.0) then
+        write(*,*) 'cusolverDnDgetrf_bufferSize failed: status=',stat,' lwork=',lwork
+        call MPI_ABORT(MPI_COMM_WORLD,904,ierr)
+    endif
+    allocate(workspace(lwork),stat=stat)
+    if(stat.ne.0) then
+        write(*,*) 'IBM LU workspace allocation failed: lwork=',lwork,' status=',stat
+        call MPI_ABORT(MPI_COMM_WORLD,906,ierr)
+    endif
+    !$acc enter data create(workspace)
+end subroutine init_ibm_workspace
+
+subroutine free_ibm_workspace()
+    use ibm_workspace
+    implicit none
+    !$acc exit data delete(ub,vb,bu,bv,ustar,vstar,glx,gly,rho_adj,xx1,xx2,as,devIpiv,devInfo,workspace)
+    deallocate(ub,vb,bu,bv,ustar,vstar,glx,gly,rho_adj,xx1,xx2,as,devIpiv,workspace)
+end subroutine free_ibm_workspace
+
+subroutine immersed_boundary_Wu(mesh,h,reuse_ibm)
     use mpi
     use cublas
     use cusolverDn
 	use com_date
     use meshtype
+    use ibm_workspace
 	implicit none
 	
 	type(mesh_dat) mesh
-	integer sp,ep,ip,jp,i,j,k,k1,num,temn,smooth,spp,epp,wing,seg_start,point_start
-    real(kind=ps),  allocatable ::  ub(:),vb(:),ustar(:),vstar(:),glx(:),gly(:),bu(:),bv(:),xx1(:,:),xx2(:,:),as(:,:),rho_adj(:)
+    logical, intent(in) :: reuse_ibm
+    integer, parameter :: smooth=1
+    integer :: i,j,k,wing,seg_start,point_start,stat
     real(kind=ps) disr,x0,y0,kernel1,kernel2,temp1,temp2
-    real*8,  allocatable :: Workspace(:)
-    integer :: devIpiv(max_boundary_segments),devInfo,lwork,stat
     type(cusolverDnHandle) :: h
     if(myid.eq.0) then
-    smooth=1
-    
-	!$acc update host(adjoint_n)
-    num=adjoint_n
-!	allocate (ub(b_segment_count),vb(b_segment_count),ustar(num),vstar(num),bu(b_segment_count),bv(b_segment_count),xx1(b_segment_count,num),xx2(num,b_segment_count),as((b_segment_count),(b_segment_count)),glx(num),gly(num))
-    allocate (ub(b_segment_count),vb(b_segment_count),ustar(num),vstar(num),bu(b_segment_count),bv(b_segment_count),xx1(b_segment_count,num),xx2(num,b_segment_count),as(b_segment_count,b_segment_count),glx(num),gly(num),rho_adj(num))
 
-    !$acc enter data create (ub,vb,ustar,vstar,bu,bv,xx1,xx2,as,glx,gly,rho_adj,devIpiv,devInfo)
-
-    !$acc update device (omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v,body_vertical_v)
+    ! move_boundary already uploaded the angle with the current geometry.
+    !$acc update device (omega_arr,sau_arr,sbv_arr,body_extra_v,body_vertical_v)
     !$acc kernels present(xb0,yb0,ub,vb,omega_arr,angle_arr,sau_arr,sbv_arr,body_extra_v,body_vertical_v,wing_segment_start,wing_point_start)
     !$acc loop seq
     do wing=1,wing_count
@@ -1554,57 +1601,60 @@ subroutine immersed_boundary_Wu(mesh,h)
     !$acc end kernels
 
     call cpu_time(time_s5)
-    !$acc kernels loop copyin(smooth) present(mesh,xx1,xx2,adjoint_p,arc_l,xb2,yb2) create(kernel1,kernel2,x0,y0)
-    do k=1,b_segment_count
-        do i=1,adjoint_n
-            x0=mesh%ox+mesh%scale*dble(adjoint_p(i,1)-1)
-            y0=mesh%oy+mesh%scale*dble(adjoint_p(i,2)-1)
-            if(smooth.eq.0) then
-                disr=abs((x0-xb2(k))/mesh%scale)
-                if(abs(disr).lt.1.0d0)then
-                    kernel1=0.125d0*(3.0d0-2.0d0*abs(disr)+sqrt(1.0d0+4.0d0*abs(disr)-4.0d0*disr*disr))
-                elseif ((abs(disr).lt.2.0d0).and.(abs(disr).ge.1.0d0))then
-                    kernel1=0.125d0*(5.0d0-2.0d0*abs(disr)-sqrt(-7.0d0+12.0d0*abs(disr)-4.0d0*disr*disr))
+    if(.not.reuse_ibm) then
+        !$acc parallel loop collapse(2) present(mesh,xx1,xx2,adjoint_p,arc_l,xb2,yb2) private(kernel1,kernel2,x0,y0,disr)
+        do k=1,b_segment_count
+            do i=1,adjoint_n
+                x0=mesh%ox+mesh%scale*dble(adjoint_p(i,1)-1)
+                y0=mesh%oy+mesh%scale*dble(adjoint_p(i,2)-1)
+                if(smooth.eq.0) then
+                    disr=abs((x0-xb2(k))/mesh%scale)
+                    if(abs(disr).lt.1.0d0)then
+                        kernel1=0.125d0*(3.0d0-2.0d0*abs(disr)+sqrt(1.0d0+4.0d0*abs(disr)-4.0d0*disr*disr))
+                    elseif ((abs(disr).lt.2.0d0).and.(abs(disr).ge.1.0d0))then
+                        kernel1=0.125d0*(5.0d0-2.0d0*abs(disr)-sqrt(-7.0d0+12.0d0*abs(disr)-4.0d0*disr*disr))
+                    else
+                        kernel1=0.0d0
+                    endif
+                    disr=abs((y0-yb2(k))/mesh%scale)
+                    if(abs(disr).lt.1.0d0)then
+                        kernel2=0.125d0*(3.0d0-2.0d0*abs(disr)+sqrt(1.0d0+4.0d0*abs(disr)-4.0d0*disr*disr))
+                    elseif ((abs(disr).lt.2.0d0).and.(abs(disr).ge.1.0d0))then
+                        kernel2=0.125d0*(5.0d0-2.0d0*abs(disr)-sqrt(-7.0d0+12.0d0*abs(disr)-4.0d0*disr*disr))
+                    else
+                        kernel2=0.0d0
+                    endif
                 else
-                    kernel1=0.0d0
+                    disr=abs((x0-xb2(k))/mesh%scale)
+                    if(abs(disr).le.0.5d0)then
+                        kernel1=0.375d0+0.03125d0*pai-0.25d0*disr*disr
+                    elseif ((abs(disr).le.1.5d0).and.(abs(disr).ge.0.5d0)) then
+                        kernel1=0.25d0+0.125d0*(1.0d0-disr)*sqrt(-2.0d0+8.0d0*disr-4.0d0*disr*disr)-0.125*asin(sqrt(2.0d0)*(disr-1.0d0))
+                    elseif ((abs(disr).le.2.5d0).and.(abs(disr).ge.1.5d0)) then
+                        kernel1=1.0625d0-0.015625d0*pai-0.75d0*disr+0.125*disr*disr+0.0625d0*(disr-2.0d0)*sqrt(-14.0d0+16.0d0*disr-4.0d0*disr*disr)+0.0625d0*asin(sqrt(2.0d0)*(disr-2.0d0))
+                    else
+                        kernel1=0.0d0
+                    endif
+                    disr=abs((y0-yb2(k))/mesh%scale)
+                    if(abs(disr).le.0.5d0)then
+                        kernel2=0.375d0+0.03125d0*pai-0.25d0*disr*disr
+                    elseif ((abs(disr).le.1.5d0).and.(abs(disr).ge.0.5d0)) then
+                        kernel2=0.25d0+0.125d0*(1.0d0-disr)*sqrt(-2.0d0+8.0d0*disr-4.0d0*disr*disr)-0.125*asin(sqrt(2.0d0)*(disr-1.0d0))
+                    elseif ((abs(disr).le.2.5d0).and.(abs(disr).ge.1.5d0)) then
+                        kernel2=1.0625d0-0.015625d0*pai-0.75d0*disr+0.125*disr*disr+0.0625d0*(disr-2.0d0)*sqrt(-14.0d0+16.0d0*disr-4.0d0*disr*disr)+0.0625d0*asin(sqrt(2.0d0)*(disr-2.0d0))
+                    else
+                        kernel2=0.0d0
+                    endif
                 endif
-                disr=abs((y0-yb2(k))/mesh%scale)
-                if(abs(disr).lt.1.0d0)then
-                    kernel2=0.125d0*(3.0d0-2.0d0*abs(disr)+sqrt(1.0d0+4.0d0*abs(disr)-4.0d0*disr*disr))
-                elseif ((abs(disr).lt.2.0d0).and.(abs(disr).ge.1.0d0))then
-                    kernel2=0.125d0*(5.0d0-2.0d0*abs(disr)-sqrt(-7.0d0+12.0d0*abs(disr)-4.0d0*disr*disr))
-                else
-                    kernel2=0.0d0
-                endif
-            else
-                disr=abs((x0-xb2(k))/mesh%scale)
-                if(abs(disr).le.0.5d0)then
-                    kernel1=0.375d0+0.03125d0*pai-0.25d0*disr*disr
-                elseif ((abs(disr).le.1.5d0).and.(abs(disr).ge.0.5d0)) then
-                    kernel1=0.25d0+0.125d0*(1.0d0-disr)*sqrt(-2.0d0+8.0d0*disr-4.0d0*disr*disr)-0.125*asin(sqrt(2.0d0)*(disr-1.0d0))
-                elseif ((abs(disr).le.2.5d0).and.(abs(disr).ge.1.5d0)) then
-                    kernel1=1.0625d0-0.015625d0*pai-0.75d0*disr+0.125*disr*disr+0.0625d0*(disr-2.0d0)*sqrt(-14.0d0+16.0d0*disr-4.0d0*disr*disr)+0.0625d0*asin(sqrt(2.0d0)*(disr-2.0d0))
-                else
-                    kernel1=0.0d0
-                endif
-                disr=abs((y0-yb2(k))/mesh%scale)
-                if(abs(disr).le.0.5d0)then
-                    kernel2=0.375d0+0.03125d0*pai-0.25d0*disr*disr
-                elseif ((abs(disr).le.1.5d0).and.(abs(disr).ge.0.5d0)) then
-                    kernel2=0.25d0+0.125d0*(1.0d0-disr)*sqrt(-2.0d0+8.0d0*disr-4.0d0*disr*disr)-0.125*asin(sqrt(2.0d0)*(disr-1.0d0))
-                elseif ((abs(disr).le.2.5d0).and.(abs(disr).ge.1.5d0)) then
-                    kernel2=1.0625d0-0.015625d0*pai-0.75d0*disr+0.125*disr*disr+0.0625d0*(disr-2.0d0)*sqrt(-14.0d0+16.0d0*disr-4.0d0*disr*disr)+0.0625d0*asin(sqrt(2.0d0)*(disr-2.0d0))
-                else
-                    kernel2=0.0d0
-                endif
-            endif
-            xx1(k,i)=kernel1*kernel2
-            xx2(i,k)=kernel1*kernel2*arc_l(k)
+                xx1(k,i)=kernel1*kernel2
+                xx2(i,k)=kernel1*kernel2*arc_l(k)
+            enddo
         enddo
-    enddo
-    !$acc end kernels loop
+        !$acc end parallel loop
+    endif
     call cpu_time(time_e5)
 
+    ! Fluid velocities and both right-hand sides change even at fixed pose.
     !$acc kernels loop present(mesh,adjoint_p,ustar,vstar)
     do k=1,adjoint_n
         i=adjoint_p(k,1)
@@ -1614,8 +1664,11 @@ subroutine immersed_boundary_Wu(mesh,h)
     enddo
     !$acc end kernels loop
 
+    ! Only adjoint_n rows of xx2 are active. Its physical column stride stays fixed.
     !$acc host_data use_device (xx1,xx2,as,bu,bv,ustar,vstar)
-    call cublasDgemm('N','N',b_segment_count,b_segment_count,adjoint_n,1.0d0,xx1,b_segment_count,xx2,adjoint_n,0.0d0,as,b_segment_count)
+    if(.not.reuse_ibm) then
+        call cublasDgemm('N','N',b_segment_count,b_segment_count,adjoint_n,1.0d0,xx1,b_segment_count,xx2,ibm_node_capacity,0.0d0,as,b_segment_count)
+    endif
     call cublasDgemv('N',b_segment_count,adjoint_n,1.0d0,xx1,b_segment_count,ustar,1,0.0d0,bu,1)
     call cublasDgemv('N',b_segment_count,adjoint_n,1.0d0,xx1,b_segment_count,vstar,1,0.0d0,bv,1)
     !$acc end host_data
@@ -1633,24 +1686,18 @@ subroutine immersed_boundary_Wu(mesh,h)
 		write(*,*) 'IBM DEBUG rhs-y(min,max)=', minval(comj(1:b_segment_count,2)), maxval(comj(1:b_segment_count,2))
 	endif
     call cpu_time(time_s6)
-    !$acc host_data use_device (as)
-    stat=cusolverDnDgetrf_bufferSize(h, b_segment_count, b_segment_count, as, b_segment_count,lwork)
-    !$acc end host_data
-	if ((stat.ne.0).or.(lwork.le.0)) then
-		write(*,*) 'cusolverDnDgetrf_bufferSize failed: status=',stat,' lwork=',lwork
-		call MPI_ABORT(MPI_COMM_WORLD,904,ierr)
-	endif
-    allocate (Workspace(lwork))
-    !$acc enter data create (Workspace)
-    !$acc host_data use_device (as,Workspace,devIpiv,devInfo)
-    stat=cusolverDnDgetrf(h,b_segment_count,b_segment_count,as,b_segment_count,Workspace,devIpiv,devInfo)
-	!$acc end host_data
-	!$acc update self(devInfo)
-	if ((stat.ne.0).or.(devInfo.ne.0)) then
-		write(*,*) 'cusolverDnDgetrf failed: status=',stat,' devInfo=',devInfo
-		call MPI_ABORT(MPI_COMM_WORLD,901,ierr)
-	endif
-	!$acc host_data use_device (as,devIpiv,comj,devInfo)
+    if(.not.reuse_ibm) then
+        !$acc host_data use_device (as,Workspace,devIpiv,devInfo)
+        stat=cusolverDnDgetrf(h,b_segment_count,b_segment_count,as,b_segment_count,Workspace,devIpiv,devInfo)
+        !$acc end host_data
+        !$acc update self(devInfo)
+        if ((stat.ne.0).or.(devInfo.ne.0)) then
+            write(*,*) 'cusolverDnDgetrf failed: status=',stat,' devInfo=',devInfo
+            call MPI_ABORT(MPI_COMM_WORLD,901,ierr)
+        endif
+    endif
+    ! getrs reads the pivoted factors and overwrites only the new RHS.
+    !$acc host_data use_device (as,devIpiv,comj,devInfo)
     stat=cusolverDnDgetrs(h,CUBLAS_OP_N,b_segment_count,2,as,b_segment_count,devIpiv,comj,max_boundary_points,devInfo)
 	!$acc end host_data
 	!$acc update self(devInfo)
@@ -1664,14 +1711,14 @@ subroutine immersed_boundary_Wu(mesh,h)
 		write(*,*) 'IBM DEBUG solution-y(min,max)=', minval(comj(1:b_segment_count,2)), maxval(comj(1:b_segment_count,2))
 	endif
 	!$acc host_data use_device (xx2,comj,glx,gly)
-    call cublasDgemv('N',adjoint_n,b_segment_count,1.0d0,xx2,adjoint_n,comj(:,1),1,0.0d0,glx,1)
-    call cublasDgemv('N',adjoint_n,b_segment_count,1.0d0,xx2,adjoint_n,comj(:,2),1,0.0d0,gly,1)
+    call cublasDgemv('N',adjoint_n,b_segment_count,1.0d0,xx2,ibm_node_capacity,comj(:,1),1,0.0d0,glx,1)
+    call cublasDgemv('N',adjoint_n,b_segment_count,1.0d0,xx2,ibm_node_capacity,comj(:,2),1,0.0d0,gly,1)
     !$acc end host_data
     call cpu_time(time_e6)
 
     call cpu_time(time_s7)
-    !$acc kernels present(mesh,ustar,vstar,adjoint_p,glx,gly,gforce,rho_adj) create(temp1,temp2,i,j)
-    !$acc loop independent
+    ! On a reused support every active force is overwritten before collision.
+    !$acc parallel loop present(mesh,ustar,vstar,adjoint_p,glx,gly,gforce,rho_adj) private(temp1,temp2,i,j)
     do k=1, adjoint_n
         i=adjoint_p(k,1)
         j=adjoint_p(k,2)
@@ -1683,10 +1730,9 @@ subroutine immersed_boundary_Wu(mesh,h)
         gforce(i,j,1)=temp1
         gforce(i,j,2)=temp2
     enddo
-    !$acc end loop
-    !$acc end kernels
+    !$acc end parallel loop
     call cpu_time(time_e7)
-    !$acc update host(glx(1:adjoint_n),gly(1:adjoint_n),rho_adj(1:adjoint_n),adjoint_p(1:adjoint_n,:),adjoint_wing_id(1:adjoint_n))
+    !$acc update host(glx(1:adjoint_n),gly(1:adjoint_n),rho_adj(1:adjoint_n))
     wing_force=0.0d0
     wing_moment=0.0d0
     do k=1,adjoint_n
@@ -1722,6 +1768,12 @@ subroutine immersed_boundary_Wu(mesh,h)
     ! Translational dynamics is advanced by evolution at a consistent output time,
     ! after raw forces have been distributed to every MPI rank.
     endif ! rank 0 owns the coupled IBM solve
+    if(numprocs.eq.1) then
+        ! Motion is integrated on the host. Upload position and velocity only
+        ! at their next use in move_boundary and the Wu velocity kernel.
+        call update_body_extra_from_rel()
+        return
+    endif
     call MPI_BCAST(body_rel_a,wing_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
     call MPI_BCAST(body_rel_a_prev,wing_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
     call MPI_BCAST(body_rel_v,wing_count,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierr)
@@ -1737,10 +1789,7 @@ subroutine immersed_boundary_Wu(mesh,h)
     !$acc update device (body_rel_a,body_rel_a_prev,body_rel_v,body_rel_v_prev,body_rel_s,body_rel_s_prev,body_rel_pos)
     !$acc update device (body_rel_theta,body_rel_theta_prev,body_rel_temp_theta,body_rel_temp_theta_prev)
     !$acc update device (body_extra_v,body_extra_s,body_extra_pos)
-    if(myid.eq.0) then
-    !$acc exit data delete (ub,vb,ustar,vstar,bu,bv,xx1,xx2,as,glx,gly,rho_adj,devIpiv,devInfo,Workspace)
-    endif
-end
+end subroutine immersed_boundary_Wu
 
 subroutine matmulvoc(c,a,b,num1,num2)
     !$acc routine seq

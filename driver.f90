@@ -428,7 +428,7 @@ subroutine reset_zmq_episode(mesh, n, flag2, pending_flow_output)
 
     !$acc update device (mesh)
     !$acc update device (myid,numprocs,leftpro,rightpro,layer1,matm,inversematm,e,w,gforce,comj,wing_force,wing_moment)
-    !$acc update device (b_point1,b_point,b_segment_count,wing_point_start,wing_segment_start,adjoint_wing_id)
+    !$acc update device (b_point1,b_point,b_segment_count,wing_point_start,wing_segment_start)
     !$acc update device (sb_arr,sbv_arr,sbac_arr,sa_arr,sau_arr,saac_arr,angle_arr,omega_arr,omgac_arr)
     !$acc update device (body_rel_a,body_rel_v,body_rel_s,body_rel_pos,body_rel_theta,body_rel_temp_theta)
     !$acc update device (body_rel_a_prev,body_rel_v_prev,body_rel_s_prev,body_rel_theta_prev,body_rel_temp_theta_prev)
@@ -635,15 +635,17 @@ subroutine run_zmq_time_step(mesh, n, nforce, h, flag2, pending_flow_output)
     integer, intent(in) :: nforce
     logical, intent(inout) :: pending_flow_output
     type(cusolverDnHandle) :: h
+    logical :: report_step
 
     time = dble(n - 1) * (mesh_min_scale * UU)
     call MPI_BARRIER(MPI_COMM_WORLD, ierr)
-    if (n.ge.2) call erranalysis(mesh, n)
+    report_step = iteration_report_due(n)
+    if (report_step.and..not.online_initializing) call erranalysis(mesh, n)
     call evolution(mesh, n, nforce, h)
 
     ! Synchronized mesh following is handled inside evolution.
     if (flag2.gt.0) flag2 = flag2 - 1
-    if ((myid.eq.0).and.(mod(n,100).eq.0)) then
+    if (myid.eq.0.and.report_step) then
         if(online_initializing) then
             print*, 'Online initial hold elapsed=',dble(n)*mesh_min_scale*UU,' / ',online_initial_hold_time
         else

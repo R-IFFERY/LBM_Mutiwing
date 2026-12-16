@@ -249,7 +249,7 @@ subroutine move_boundary(mesh)
 	
 	type(mesh_dat) mesh
 	integer i0,i1,i2,j1,j2,i,j,wing,point_start,seg_start
-	real(kind=ps) temp,temp1
+	real(kind=ps) temp
     real(kind=ps) :: check_x,check_y,margin
 	
     ! Keep the complete five-point IBM kernel inside the finest interior.
@@ -269,7 +269,7 @@ subroutine move_boundary(mesh)
         enddo
     enddo
 		!$acc update device (angle_arr,sa_arr,sb_arr,body_extra_s,body_vertical_s,movenum)
-		!$acc kernels present(xb0,yb0,xb1,yb1,xb2,yb2,angle_arr,sa_arr,sb_arr,body_extra_s,body_vertical_s,mesh,movenum,adjoint_p,adjoint_wing_id,gforce,adjoint_n)
+		!$acc kernels present(xb0,yb0,xb1,yb1,xb2,yb2,angle_arr,sa_arr,sb_arr,body_extra_s,body_vertical_s,mesh,movenum,adjoint_p,gforce,adjoint_n)
 	!$acc loop seq
 	do wing=1,wing_count
 		point_start=wing_point_start(wing)
@@ -298,15 +298,17 @@ subroutine move_boundary(mesh)
         mesh%body(i1,j1)=0
         gforce(i1,j1,1)=0.0d0
 		gforce(i1,j1,2)=0.0d0
-		adjoint_wing_id(i)=0
     enddo
 	!$acc end loop
 
-	adjoint_n=1
-	!$acc loop seq
+    !$acc end kernels
+
+    ! Each segment searches independently. Keep the original distance tests
+    ! (including equality at 2.5 cells) and the device coordinate arithmetic.
+    !$acc parallel loop present(mesh,xb2,yb2,ibm_bounds) private(i1,i2,j1,j2,i,temp)
 	do i0=1,b_segment_count
-		wing=(i0-1)/boundary_segments_per_wing+1
 		i1=int((xb2(i0)-mesh%ox)/mesh%scale+1.0d0)
+        !$acc loop seq
 		do i=i1,1,-1
 			temp=mesh%ox+dble(i-1)*mesh%scale
 			if(abs((temp-xb2(i0))/mesh%scale).gt.2.5d0) then
@@ -315,6 +317,7 @@ subroutine move_boundary(mesh)
 			endif
 		enddo
 		i2=int((xb2(i0)-mesh%ox)/mesh%scale+1.0d0)
+        !$acc loop seq
 		do i=i2,mesh%Nx
 			temp=mesh%ox+dble(i-1)*mesh%scale
 			if(abs((temp-xb2(i0))/mesh%scale).gt.2.5d0) then
@@ -323,6 +326,7 @@ subroutine move_boundary(mesh)
 			endif
 		enddo
 		j2=int((yb2(i0)-mesh%oy)/mesh%scale+1.0d0)
+        !$acc loop seq
 		do i=j2,mesh%Ny
 			temp=mesh%oy+dble(i-1)*mesh%scale
 			if(abs((temp-yb2(i0))/mesh%scale).gt.2.5d0) then
@@ -331,6 +335,7 @@ subroutine move_boundary(mesh)
 			endif
 		enddo
 		j1=int((yb2(i0)-mesh%oy)/mesh%scale+1.0d0)
+        !$acc loop seq
 		do i=j1,1,-1
 			temp=mesh%oy+dble(i-1)*mesh%scale
 			if(abs((temp-yb2(i0))/mesh%scale).gt.2.5d0) then
@@ -338,20 +343,52 @@ subroutine move_boundary(mesh)
 				exit
 			endif
         enddo
-		do i=i1,i2
-			do j=j1,j2
-				if(mesh%body(i,j).eq.0)then
-					mesh%body(i,j)=1
-	                    adjoint_p(adjoint_n,1)=i
-	                    adjoint_p(adjoint_n,2)=j
-	                    adjoint_wing_id(adjoint_n)=wing
-	                    adjoint_n=adjoint_n+1
-	                endif
-			enddo
+        ibm_bounds(1,i0)=i1
+        ibm_bounds(2,i0)=i2
+        ibm_bounds(3,i0)=j1
+        ibm_bounds(4,i0)=j2
+    enddo
+    !$acc end parallel loop
+
+    !$acc update self(ibm_bounds)
+
+    ! Reuse the host copy of the finest IBM mask. Rebuilding from zero also
+    ! handles a shifted grid or a restart, which invalidates the old node list.
+    ! First visit wins, in segment/i/j order, including shared wing supports.
+    mesh%body=0
+    adjoint_n=0
+    do i0=1,b_segment_count
+        wing=(i0-1)/boundary_segments_per_wing+1
+        i1=ibm_bounds(1,i0)
+        i2=ibm_bounds(2,i0)
+        j1=ibm_bounds(3,i0)
+        j2=ibm_bounds(4,i0)
+        if(i1.lt.1.or.i2.gt.mesh%Nx.or.j1.lt.1.or.j2.gt.mesh%Ny.or.i1.gt.i2.or.j1.gt.j2) then
+            write(*,*) 'Invalid IBM support on rank',myid,' segment=',i0,' bounds=',ibm_bounds(:,i0)
+            call MPI_ABORT(MPI_COMM_WORLD,913,ierr)
+        endif
+        do i=i1,i2
+            do j=j1,j2
+                if(mesh%body(i,j).ne.0) cycle
+                mesh%body(i,j)=1
+                adjoint_n=adjoint_n+1
+                ! Count overflow without writing beyond the allocated capacity.
+                if(adjoint_n.gt.ibm_node_capacity) cycle
+                adjoint_p(adjoint_n,1)=i
+                adjoint_p(adjoint_n,2)=j
+                adjoint_wing_id(adjoint_n)=wing
+            enddo
         enddo
-	enddo
-	!$acc end loop
-    adjoint_n=adjoint_n-1
-	!$acc end kernels
-	!-------------------------------------------------------------------------------
+    enddo
+    if(adjoint_n.lt.1.or.adjoint_n.gt.ibm_node_capacity) then
+        write(*,*) 'Invalid IBM node count on rank',myid,' count=',adjoint_n,' capacity=',ibm_node_capacity
+        call MPI_ABORT(MPI_COMM_WORLD,905,ierr)
+    endif
+    !$acc update device(adjoint_n,adjoint_p(1:adjoint_n,:))
+    ! The previous mask was cleared on the device above. Set only active cells.
+    !$acc parallel loop present(mesh,adjoint_p)
+    do i=1,adjoint_n
+        mesh%body(adjoint_p(i,1),adjoint_p(i,2))=1
+    enddo
+    !$acc end parallel loop
 end subroutine
